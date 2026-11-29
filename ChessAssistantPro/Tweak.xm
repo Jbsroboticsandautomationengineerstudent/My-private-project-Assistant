@@ -2214,7 +2214,7 @@ static void HECoreNewGame(int playingWhite, int elo) {
     HES.gameFatTailMag     = 0.40 + HEFrand() * 0.40;
     // Beginner patterns: scale with ELO — low ELO hangs pieces, plays queen early
     {
-        double beginner = HEMath::clamp(1.0 - HEHP.t, 0.0, 1.5);
+        double beginner = std::max(0.0, std::min(1.5, 1.0 - HEHP.t));
         HES.gameHangProb      = (0.04 + HEFrand() * 0.08) * beginner;
         HES.gameQueenOutProb  = (0.15 + HEFrand() * 0.25) * beginner;
         HES.gameSamePieceBias = (0.20 + HEFrand() * 0.30) * beginner;

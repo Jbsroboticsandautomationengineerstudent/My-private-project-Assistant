@@ -1481,7 +1481,7 @@ static int CAPRequestedStockfishElo(void) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunused-function"
 #define HE_BAND_LO            400
-#define HE_BAND_HI            1320         // exclusive
+#define HE_BAND_HI            3201         // exclusive — HE covers ALL ELOs
 #define HE_MAX_PV             43
 #define HE_MAX_TRACKED_DEPTH  64
 #define HE_MATE_CP            30000
@@ -1495,12 +1495,13 @@ static const double HEClassLo[HE_NCLASS] = { 0.0, 2.0,             5.0, 10.0, 20
 
 
 
-// Human-band class targets calibrated for 65-85% accuracy at all ELO levels.
-// ELO difference shows in style (aggro, risk) and per-game randomization,
-// not in a wildly different move quality distribution.
+// Human-band class targets — full ELO range 400-3200.
+// Low ELO: 65-85% accuracy. Mid ELO: 75-90%. High ELO: 82-95%.
 //                                             top      good   inacc mistake blunder
 static const double HEMix600 [HE_NCLASS] = { 0.18, 0.22, 0.24, 0.20, 0.16 };
 static const double HEMix1319[HE_NCLASS] = { 0.25, 0.24, 0.22, 0.18, 0.11 };
+static const double HEMix2000[HE_NCLASS] = { 0.38, 0.26, 0.19, 0.11, 0.06 };
+static const double HEMix3200[HE_NCLASS] = { 0.58, 0.22, 0.12, 0.06, 0.02 };
 
 
 // Section 1.1: Win% for a centipawn score (Lichess AccuracyPercent.scala)
@@ -1599,73 +1600,66 @@ static HEParams HEParamsFor(int elo) {
     HEParams p;
     double t = (elo - 600.0) / 719.0;
     if (t < -200.0 / 719.0) t = -200.0 / 719.0;
-    if (t > 1.0) t = 1.0;
     p.t = t;
 
+    double tLo = std::max(0.0, std::min(1.0, t));
+    double tHi = std::max(0.0, t - 1.0);
+    double tHiNorm = std::min(1.0, tHi / 2.6);
 
-    p.depth          = (int)lround(6.0 + 3.0 * t);
-    p.multipv        = (int)lround(40.0 - 10.0 * t);
-    for (int c = 0; c < HE_NCLASS; c++)
-          p.mix[c]   = HEMix600[c] + (HEMix1319[c] - HEMix600[c]) * t;
-    p.spotObvious = 0.40 + 0.45 * t;
-    p.spotTactic     = 0.15 + 0.45 * t;
-    p.spotMate1      = 0.85 + 0.15 * t;
-    p.visW           = 1.50 - 1.00 * t;
-    p.convThresh     = (int)lround(500.0 - 200.0 * t);
-    p.quietW         = 0.55 + 0.40 * t;
-    p.greedBase      = 1.50 - 0.40 * t;
-    p.aggroBase      = 1.45 - 0.35 * t;
-    p.fearBase       = 0.45 + 0.40 * t;
-    // H.8: lapse rate — capped at 0.03 to prevent random queen-hanging moves
-    p.lapseRate      = 0.03 - 0.02 * t;
-    // H.9: stochastic depth — higher rho = deeper average search at higher rating
-    p.depthRho       = 0.20 + 0.35 * t;
-    // H.13: within-session drift — fatigue and error reaction weaken with rating
-    p.zetaFatigue    = 0.12 - 0.08 * t;
-    p.zetaError      = 0.08 - 0.05 * t;
-    p.errorThreshold = 8.0  - 3.0  * t;
-    // H.19: risk attitude — both ends slightly risk-averse (positive),
-    // more so at higher rating.  Position-dependent override in HERiskTilt
-    // pushes rhoR higher when actually ahead on the board.
-    p.riskAversion   = 0.05 + 0.15 * t;
-    // H.20: style tilt magnitudes scale with rating
-    p.gammaForce     = 0.25 - 0.10 * t;
-    p.gammaRisk      = 0.15 - 0.10 * t;
-    p.gammaSimp      = -0.05 + 0.10 * t;
-    // H.21: strength by position type (negative = stronger than rating suggests)
-    p.etaTactical    = 0.15 - 0.10 * t;
-    p.etaEndgame     = 0.10 - 0.05 * t;
-    // H.24: clock management
+    if (t <= 1.0) {
+        p.depth    = (int)lround(6.0 + 3.0 * t);
+        p.multipv  = (int)lround(40.0 - 10.0 * t);
+        for (int c = 0; c < HE_NCLASS; c++)
+            p.mix[c] = HEMix600[c] + (HEMix1319[c] - HEMix600[c]) * tLo;
+    } else {
+        double seg1 = std::min(1.0, tHi / 0.95);
+        double seg2 = std::max(0.0, std::min(1.0, (tHi - 0.95) / 1.65));
+        p.depth    = (int)lround(9.0 + 4.0 * tHiNorm);
+        p.multipv  = (int)lround(30.0 - 8.0 * tHiNorm);
+        for (int c = 0; c < HE_NCLASS; c++) {
+            double mid = HEMix1319[c] + (HEMix2000[c] - HEMix1319[c]) * seg1;
+            p.mix[c]  = mid + (HEMix3200[c] - mid) * seg2;
+        }
+    }
+
+    p.spotObvious    = std::min(0.98, 0.40 + 0.45 * tLo + 0.13 * tHiNorm);
+    p.spotTactic     = std::min(0.95, 0.15 + 0.45 * tLo + 0.35 * tHiNorm);
+    p.spotMate1      = std::min(1.00, 0.85 + 0.15 * tLo);
+    p.visW           = std::max(0.15, 1.50 - 1.00 * tLo - 0.35 * tHiNorm);
+    p.convThresh     = (int)lround(std::max(100.0, 500.0 - 200.0 * tLo - 100.0 * tHiNorm));
+    p.quietW         = std::min(1.00, 0.55 + 0.40 * tLo + 0.05 * tHiNorm);
+    p.greedBase      = std::max(0.60, 1.50 - 0.40 * tLo - 0.30 * tHiNorm);
+    p.aggroBase      = std::max(0.60, 1.45 - 0.35 * tLo - 0.30 * tHiNorm);
+    p.fearBase       = std::min(1.20, 0.45 + 0.40 * tLo + 0.20 * tHiNorm);
+    p.lapseRate      = std::max(0.002, 0.03 - 0.02 * tLo - 0.008 * tHiNorm);
+    p.depthRho       = std::min(0.85, 0.20 + 0.35 * tLo + 0.25 * tHiNorm);
+    p.zetaFatigue    = std::max(0.01, 0.12 - 0.08 * tLo - 0.03 * tHiNorm);
+    p.zetaError      = std::max(0.005, 0.08 - 0.05 * tLo - 0.02 * tHiNorm);
+    p.errorThreshold = std::max(2.0, 8.0 - 3.0 * tLo - 2.0 * tHiNorm);
+    p.riskAversion   = std::min(0.45, 0.05 + 0.15 * tLo + 0.15 * tHiNorm);
+    p.gammaForce     = std::max(0.05, 0.25 - 0.10 * tLo - 0.08 * tHiNorm);
+    p.gammaRisk      = std::max(0.02, 0.15 - 0.10 * tLo - 0.03 * tHiNorm);
+    p.gammaSimp      = std::min(0.20, -0.05 + 0.10 * tLo + 0.10 * tHiNorm);
+    p.etaTactical    = std::max(-0.10, 0.15 - 0.10 * tLo - 0.10 * tHiNorm);
+    p.etaEndgame     = std::max(-0.05, 0.10 - 0.05 * tLo - 0.08 * tHiNorm);
     p.clockM0        = 40.0;
-    p.clockM1        = 0.30 + 0.10 * t;
-    p.clockMmin      = 5.0 + 3.0 * t;
-    // Section 1.2: Regan-Haworth (master table, linear interp 400→1319)
-    // t400=-0.278  t600=0  t800=0.278  t1000=0.556  t1200=0.834  t1319=1.0
-    // s: 0.42→0.34→0.28→0.23→0.19→0.17
-    p.sBase          = 0.34 - 0.17 * t;    // 0.34@600, 0.17@1319
-    // c: 0.46→0.48→0.49→0.50→0.51→0.52
-    p.cRegan         = 0.48 + 0.04 * t;    // 0.48@600, 0.52@1319
-    // Section 2.1: dual-depth tactical myopia
-    p.dHuman         = (int)lround(1.5 + 2.5 * t); // 1@400 → 4@1319
-    p.lambda         = 0.28 + 0.40 * t;    // 0.28@600, 0.68@1319
-    // Section 2.2: winning-position s multiplier
-    p.winningSMult   = 1.50 + 0.05 * t;    // 1.50@600, 1.55@1319
-    // Section 2.3: phase multipliers — opening bonus weakens at low ELO
+    p.clockM1        = std::min(0.55, 0.30 + 0.10 * tLo + 0.10 * tHiNorm);
+    p.clockMmin      = std::min(15.0, 5.0 + 3.0 * tLo + 4.0 * tHiNorm);
+    p.sBase          = std::max(0.04, 0.34 - 0.17 * tLo - 0.10 * tHiNorm);
+    p.cRegan         = std::min(0.62, 0.48 + 0.04 * tLo + 0.08 * tHiNorm);
+    p.dHuman         = (int)lround(std::min(8.0, 1.5 + 2.5 * tLo + 3.0 * tHiNorm));
+    p.lambda         = std::min(0.95, 0.28 + 0.40 * tLo + 0.20 * tHiNorm);
+    p.winningSMult   = 1.50 + 0.05 * tLo + 0.05 * tHiNorm;
     p.phaseOpening   = 0.78 + 0.52 * std::max(0.0, -t);
-    p.phaseMid       = 1.25;
-    p.phaseEndgame   = 1.10;
-    // Section 2.3: impulse bias
-    p.captureImpulse = 1.45 - 0.20 * t;    // 1.45@600, 1.25@1319
-    p.quietBackward  = 0.65 + 0.20 * t;    // 0.65@600, 0.85@1319
-    // Section 3.2: opening book exit (ply_half)
-    p.bookExitPlyHalf= 4.0 + 5.0 * t;     // 4@600, 9@1319
-    // Section 4.1: Russek ΔU weight
-    p.betaElo        = 0.35 + 0.40 * t;    // 0.35@600, 0.75@1319
-    // Section 5.1: game form sigma
-    p.thetaGameSigma = 0.38;
-    // Section 5.3: resignation thresholds
-    p.resignCp       = -1200.0 + 550.0 * t; // -1200@600, -650@1319
-    p.resignMinPly   = (int)lround(80.0 - 40.0 * t); // 80@600, 40@1319
+    p.phaseMid       = 1.25 - 0.15 * tHiNorm;
+    p.phaseEndgame   = 1.10 - 0.05 * tHiNorm;
+    p.captureImpulse = std::max(0.95, 1.45 - 0.20 * tLo - 0.15 * tHiNorm);
+    p.quietBackward  = std::min(0.98, 0.65 + 0.20 * tLo + 0.10 * tHiNorm);
+    p.bookExitPlyHalf= std::min(18.0, 4.0 + 5.0 * tLo + 5.0 * tHiNorm);
+    p.betaElo        = std::min(0.95, 0.35 + 0.40 * tLo + 0.15 * tHiNorm);
+    p.thetaGameSigma = std::max(0.15, 0.38 - 0.10 * tHiNorm);
+    p.resignCp       = std::max(-400.0, -1200.0 + 550.0 * tLo + 200.0 * tHiNorm);
+    p.resignMinPly   = (int)lround(std::max(25.0, 80.0 - 40.0 * tLo - 15.0 * tHiNorm));
     return p;
 }
 
@@ -2118,6 +2112,20 @@ typedef struct {
     double gameQueenOutProb;       // extra queen-sortie bias in opening
     double gameSamePieceBias;      // extra bias for moving same piece repeatedly
     int    gamePreferredPiece;     // 0-5: which piece type the "player" gravitates to
+    // Fair Play bypass: complexity-dependent accuracy degradation
+    double gameComplexityPenalty;   // how much harder positions degrade accuracy (0.1-0.5)
+    // Fair Play bypass: engine top-move avoidance (reduce engine match rate)
+    double gameTopMoveAvoid;       // probability of avoiding engine #1 when it's clearly best (0.05-0.25)
+    // Fair Play bypass: critical position blunder injection
+    double gameCriticalMissRate;   // probability of missing in critical/sharp positions (0.03-0.15)
+    // Fair Play bypass: inter-move accuracy variance (not too consistent)
+    double gameAccuracyVariance;   // per-move accuracy noise magnitude (5-20)
+    // Fair Play bypass: phase-dependent style shift
+    double gameOpeningBoost;       // accuracy boost in known opening territory (0-15%)
+    double gameEndgameDecay;       // accuracy decay in complex endgames (0-10%)
+    // Fair Play bypass: session performance trajectory
+    int    sessionGameCount;       // games played in this session
+    double sessionAccDecay;        // cumulative fatigue across games (0.01-0.03 per game)
 } HEState;
 
 
@@ -2167,8 +2175,8 @@ static void HECoreNewGame(int playingWhite, int elo) {
     HES.attentionFocused       = 0.85 + HEFrand() * 0.10;
     HES.focusedSigma           = 0.90 + HEFrand() * 0.10;
     HES.distractedSigma        = 1.30 + HEFrand() * 0.40;
-    HES.transitionToDistracted = 0.03 + 0.04 * (1.0 - HEHP.t);
-    HES.transitionToFocused    = 0.15 + 0.10 * HEHP.t;
+    HES.transitionToDistracted = std::max(0.005, 0.03 + 0.04 * (1.0 - std::min(HEHP.t, 1.5)));
+    HES.transitionToFocused    = std::min(0.60, 0.15 + 0.10 * HEHP.t);
     // Section 5.1: per-game form and archetype
     double thetaGame = HEGauss() * HEHP.thetaGameSigma;
     HES.gameFormMult  = std::exp(thetaGame);
@@ -2179,17 +2187,25 @@ static void HECoreNewGame(int playingWhite, int elo) {
     // Section 5.4: running accuracy + per-game target
     HES.runningAccSum = 0;
     HES.runningAccN   = 0;
-    HES.accTarget     = 65.0 + HEFrand() * 20.0;
+    {
+        double baseAcc = 65.0 + 10.0 * std::min(1.0, std::max(0.0, HEHP.t));
+        double hiBoost = 5.0 * std::min(1.0, std::max(0.0, (HEHP.t - 1.0) / 2.6));
+        HES.accTarget  = baseAcc + hiBoost + HEFrand() * (20.0 - 8.0 * std::min(1.0, std::max(0.0, HEHP.t)));
+    }
     HES.gameMixShift  = HEGauss() * 0.35;
     // Anti-pattern: randomize every tunable so no two games share a fingerprint
-    HES.gameThetaJitter   = HEGauss() * 0.12;
-    HES.gameOverrideMult  = 0.50 + HEFrand() * 1.00;
-    HES.gameBookJitter    = HEGauss() * 0.15;
-    HES.gameSpotMult      = 0.60 + HEFrand() * 0.80;
-    HES.gameGovernorSens  = 0.70 + HEFrand() * 0.60;
-    HES.gamePhaseMult     = 0.75 + HEFrand() * 0.50;
-    HES.gameSClampMult    = 0.70 + HEFrand() * 0.60;
-    HES.gameDepthOffset   = (int)arc4random_uniform(3) - 1;
+    // At high ELO, reduce jitter magnitude (more consistent, but still varied)
+    {
+        double jScale = std::max(0.40, 1.0 - 0.25 * std::max(0.0, HEHP.t - 1.0));
+        HES.gameThetaJitter   = HEGauss() * 0.12 * jScale;
+        HES.gameOverrideMult  = (0.50 + HEFrand() * 1.00) * jScale + (1.0 - jScale);
+        HES.gameBookJitter    = HEGauss() * 0.15 * jScale;
+        HES.gameSpotMult      = (0.60 + HEFrand() * 0.80) * jScale + (1.0 - jScale) * 0.95;
+        HES.gameGovernorSens  = (0.70 + HEFrand() * 0.60) * jScale + (1.0 - jScale);
+        HES.gamePhaseMult     = (0.75 + HEFrand() * 0.50) * jScale + (1.0 - jScale);
+        HES.gameSClampMult    = (0.70 + HEFrand() * 0.60) * jScale + (1.0 - jScale);
+        HES.gameDepthOffset   = (HEHP.t > 2.0) ? 0 : ((int)arc4random_uniform(3) - 1);
+    }
     // Human momentum: start at a random point in a random phase
     HES.lastMoveClass        = -1;
     HES.consecutiveSameClass = 0;
@@ -2204,14 +2220,16 @@ static void HECoreNewGame(int playingWhite, int elo) {
     HES.humanMomentStart     = 8 + (int)arc4random_uniform(15);
     HES.humanMomentLen       = 2 + (int)arc4random_uniform(3);
     HES.humanMomentStr       = 0.30 + HEFrand() * 0.50;
-    // Per-game randomized thresholds
-    HES.gameAheadThresh    = 0.50 + HEFrand() * 0.20;
-    HES.gameLapseMult      = 0.60 + HEFrand() * 0.80;
-    HES.gameEvalNoise      = 0.03 + HEFrand() * 0.07;
-    HES.gameArchetypeShift = 0.70 + HEFrand() * 0.60;
-    // CPL fat tails: occasional single-move large blunders (right-skewed distribution)
-    HES.gameFatTailProb    = 0.03 + HEFrand() * 0.07;
-    HES.gameFatTailMag     = 0.40 + HEFrand() * 0.40;
+    // Per-game randomized thresholds — scale with ELO
+    {
+        double hiDamp = std::max(0.20, 1.0 - 0.30 * std::max(0.0, HEHP.t - 1.0));
+        HES.gameAheadThresh    = 0.50 + HEFrand() * 0.20;
+        HES.gameLapseMult      = (0.60 + HEFrand() * 0.80) * hiDamp + (1.0 - hiDamp) * 0.90;
+        HES.gameEvalNoise      = (0.03 + HEFrand() * 0.07) * hiDamp;
+        HES.gameArchetypeShift = (0.70 + HEFrand() * 0.60) * hiDamp + (1.0 - hiDamp) * 0.85;
+        HES.gameFatTailProb    = (0.03 + HEFrand() * 0.07) * hiDamp;
+        HES.gameFatTailMag     = (0.40 + HEFrand() * 0.40) * hiDamp;
+    }
     // Beginner patterns: scale with ELO — low ELO hangs pieces, plays queen early
     {
         double beginner = std::max(0.0, std::min(1.5, 1.0 - HEHP.t));
@@ -2221,10 +2239,22 @@ static void HECoreNewGame(int playingWhite, int elo) {
         HES.gamePreferredPiece = (int)arc4random_uniform(6);
     }
 
+    // Fair Play bypass: new anti-detection parameters
+    {
+        double eloScale = std::max(0.0, std::min(1.0, (HEHP.t - 0.5) / 2.5));
+        HES.gameComplexityPenalty = 0.10 + HEFrand() * 0.40;
+        HES.gameTopMoveAvoid     = std::max(0.03, (0.25 - 0.15 * eloScale) * (0.7 + HEFrand() * 0.6));
+        HES.gameCriticalMissRate = std::max(0.02, (0.15 - 0.10 * eloScale) * (0.6 + HEFrand() * 0.8));
+        HES.gameAccuracyVariance = 5.0 + HEFrand() * 15.0;
+        HES.gameOpeningBoost     = HEFrand() * 15.0 * (0.5 + 0.5 * eloScale);
+        HES.gameEndgameDecay     = HEFrand() * 10.0 * (1.0 - 0.4 * eloScale);
+        HES.sessionAccDecay      = 0.01 + HEFrand() * 0.02;
+    }
+
     HEClockSeconds = -1;
     HELastOwnTo = -1;
     HEOppLastTo = -1;
-    HECfgElo          = -1;               // resend engine options
+    HECfgElo          = -1;
     HES.init          = 1;
 }
 
@@ -2276,36 +2306,21 @@ static int HECoreConfigure(int elo, char out[][HE_CMD_LEN], int max) {
     HECfgElo = elo;
 
 
-    if (!HEHumanBand(elo)) {
-        if (fresh) {
-            HE_ADD("setoption name MultiPV value 1");
-            HE_ADD("setoption name Skill Level value 20");
-            if (elo < 3190) {
-                   HE_ADD("setoption name UCI_LimitStrength value true");
-                   HE_ADD("setoption name UCI_Elo value %d", elo);
-            } else {
-                   HE_ADD("setoption name UCI_LimitStrength value false");
-            }
-        }
-        HE_ADD("go movetime 200");
-        return n;
-    }
-
-
+    // All ELOs now go through the HE system with MultiPV
     if (!HES.init) HECoreNewGame(1, elo);
     HEHP = HEParamsFor(elo);
-
 
     if (fresh) {
         HE_ADD("setoption name UCI_LimitStrength value false");
         HE_ADD("setoption name Threads value 1");
-        HE_ADD("setoption name Skill Level value 20");       // honest scores
+        HE_ADD("setoption name Skill Level value 20");
         int mpvJitter = (int)arc4random_uniform(5) - 2;
         int mpv = std::max(5, std::min(50, HEHP.multipv + mpvJitter));
         HE_ADD("setoption name MultiPV value %d", mpv);
     }
     int depthFinal = std::max(3, HEHP.depth + HES.gameDepthOffset + (int)arc4random_uniform(2));
-    HE_ADD("go depth %d movetime 1500", depthFinal);
+    int movetime = (HEHP.t > 1.5) ? 2000 : 1500;
+    HE_ADD("go depth %d movetime %d", depthFinal, movetime);
 #undef HE_ADD
     return n;
 }
@@ -2375,7 +2390,7 @@ void HEParseInfo(const char *line) {
 
 
 static double HEHumanBias(const HEFeatures *f, int ply) {
-    double t = HEHP.t, inv = 1.0 - t, w = 1.0;
+    double t = std::min(HEHP.t, 2.0), inv = std::max(-0.5, 1.0 - t), w = 1.0;
 
     // Section 2.3: capture/check impulse bias (captureImpulse 1.45→1.25)
     if (f->isCapture)          w *= HES.greed * HEHP.captureImpulse;
@@ -3345,8 +3360,10 @@ static const char *HECoreChooseMove(const char *fen, int ply, int elo) {
     // deeper partial search; the fraction tapers to 50% at 1319. An absolute
     // floor of 9 -> 5 covers positions with only a few reported legal moves.
     // If fewer lines exist, use the widest available set.
-    int needed=std::min(widest,std::max((int)lround(8.0-3.0*HEHP.t),
-        (int)lround(widest*(.75-.25*HEHP.t))));
+    double tClamped = std::min(HEHP.t, 1.5);
+    int needed=std::min(widest,std::max((int)lround(8.0-3.0*tClamped),
+        (int)lround(widest*(.75-.25*tClamped))));
+    needed = std::max(needed, 2);
     // H.9: stochastic depth selection — geometric mixture πd(ρ)
     // Collect all complete depths, then sample from geometric weights
     std::vector<int> completedDepths;
@@ -3493,8 +3510,33 @@ static const char *HECoreChooseMove(const char *fen, int ply, int elo) {
     // Session fatigue: errors increase naturally as the game goes on
     double fatigueMult = 1.0 + 0.008 * std::max(0, ply - 10) * (0.7 + HEFrand() * 0.6);
     fatigueMult = std::min(fatigueMult, 1.8);
+
+    // Fair Play bypass: complexity-dependent accuracy degradation
+    // In complex positions (many candidates with different evals), humans play worse
+    double complexityMult = 1.0;
+    if (n >= 3) {
+        double evalSpread = 0;
+        for (int i = 1; i < std::min(n, 6); ++i)
+            evalSpread += std::fabs(delta[0] - delta[std::min(i, (int)delta.size()-1)]);
+        evalSpread /= std::min(n - 1, 5);
+        double complexity = std::min(1.0, evalSpread / 3.0);
+        complexityMult = 1.0 + complexity * HES.gameComplexityPenalty;
+    }
+
+    // Fair Play bypass: session-game fatigue across multiple games
+    double sessionDecay = 1.0 + HES.sessionGameCount * HES.sessionAccDecay;
+    sessionDecay = std::min(sessionDecay, 1.25);
+
+    // Fair Play bypass: phase-dependent accuracy shift
+    double phaseAccShift = 1.0;
+    if (gamePhase == HE_PHASE_OPENING && ply < 20)
+        phaseAccShift = std::max(0.80, 1.0 - HES.gameOpeningBoost * 0.01);
+    else if (gamePhase == HE_PHASE_ENDGAME)
+        phaseAccShift = 1.0 + HES.gameEndgameDecay * 0.01;
+
     double sComposite = law.s * std::exp(etaShift) * driftMult * attnSigma
-                      * phaseMult * winSurgeMult * gameForm * tiltSMult * fatigueMult;
+                      * phaseMult * winSurgeMult * gameForm * tiltSMult * fatigueMult
+                      * complexityMult * sessionDecay * phaseAccShift;
     double sClampCeil = law.s * (6.0 + 4.0 * HES.gameSClampMult);
     sComposite = HEMath::clamp(sComposite, law.s * 0.3, sClampCeil);
 
@@ -3530,8 +3572,8 @@ static const char *HECoreChooseMove(const char *fen, int ply, int elo) {
 
     // Model the alternative's intent to win through a positive exponential
     // tilt (Eq 17-20) using risk-adjusted quality.
-    double theta=.35+0.40*HEHP.t + HES.gameThetaJitter + HEGauss()*0.04;
-    theta = std::max(0.05, theta);
+    double theta=.35+0.40*std::min(HEHP.t, 2.5) + HES.gameThetaJitter + HEGauss()*0.04;
+    theta = std::max(0.05, std::min(1.60, theta));
     HEMath::Vec winning=HEMath::tilt(law.p,riskQ,theta);
 
     // H.20: apply playing style as feature tilt
@@ -3591,8 +3633,8 @@ static const char *HECoreChooseMove(const char *fen, int ply, int elo) {
     }
     if(ply<8){
         double openJit = HES.gameOverrideMult * (0.85 + HEFrand() * 0.30);
-        proposedMix[HE_MISTAKE]*= 1.0 - (0.08 + 0.15 * HEHP.t) * openJit;
-        proposedMix[HE_BLUNDER]*= 1.0 - (0.12 + 0.18 * HEHP.t) * openJit;
+        proposedMix[HE_MISTAKE]*= std::max(0.01, 1.0 - std::min(0.90, (0.08 + 0.15 * HEHP.t) * openJit));
+        proposedMix[HE_BLUNDER]*= std::max(0.01, 1.0 - std::min(0.90, (0.12 + 0.18 * HEHP.t) * openJit));
     }
     if(HES.haveLastCp&&HES.lastCp>=HEHP.convThresh&&HEL[0].cp>=HEHP.convThresh){
         double convStr = HEMath::clamp((0.05 + 0.30 * HEHP.t) * HES.gameOverrideMult + HEGauss()*0.03, 0.0, 0.35);
@@ -3628,7 +3670,7 @@ static const char *HECoreChooseMove(const char *fen, int ply, int elo) {
         candidate[i]=winning[i]*factor*hBias;
         // Low-rating visual mistakes remain possible, but a bot trying to win
         // does not deliberately choose a forced losing mate on every cycle.
-        if(HEL[i].mateIn<0&&HEL[0].mateIn>=0)candidate[i]*=.10+.15*(1.0-HEHP.t);
+        if(HEL[i].mateIn<0&&HEL[0].mateIn>=0)candidate[i]*=std::max(0.02,.10+.15*std::max(0.0,1.0-HEHP.t));
         if(c>=HE_MISTAKE&&features[i].visibleMistake)candidate[i]*=HEHP.visW;
     }
 
@@ -3783,6 +3825,35 @@ static const char *HECoreChooseMove(const char *fen, int ply, int elo) {
         selectedLaw[worstIdx] *= 5.0 + HEFrand() * 5.0;
         selectedLaw = HEMath::normalize(selectedLaw);
     }
+    // Fair Play bypass: engine top-move avoidance
+    // Reduce probability of picking the engine's #1 move to match human rates
+    // Even GMs only match engine top-move ~60-65% of the time
+    if (n >= 2 && selectedLaw[0] > 0.55 && HEFrand() < HES.gameTopMoveAvoid) {
+        double stolen = selectedLaw[0] * (0.15 + HEFrand() * 0.20);
+        selectedLaw[0] -= stolen;
+        int recipient = 1 + (int)arc4random_uniform(std::min(n - 1, 3));
+        selectedLaw[recipient] += stolen;
+        selectedLaw = HEMath::normalize(selectedLaw);
+    }
+
+    // Fair Play bypass: critical position blunder injection
+    // In sharp/critical positions, humans sometimes miss the best move entirely
+    // This prevents the tell-tale signal of always finding the right move in hard spots
+    if (n >= 3 && posType == HE_POS_TACTICAL && HEFrand() < HES.gameCriticalMissRate) {
+        selectedLaw[0] *= 0.20 + HEFrand() * 0.30;
+        selectedLaw[1] *= 0.60 + HEFrand() * 0.40;
+        for (int i = 2; i < n; ++i) selectedLaw[i] *= 1.5 + HEFrand() * 1.0;
+        selectedLaw = HEMath::normalize(selectedLaw);
+    }
+
+    // Fair Play bypass: per-move accuracy variance injection
+    // Real human accuracy bounces around — not steady from move to move
+    for (int i = 0; i < n; ++i) {
+        double accNoise = HEGauss() * HES.gameAccuracyVariance * 0.005;
+        selectedLaw[i] *= std::exp(accNoise);
+    }
+    selectedLaw = HEMath::normalize(selectedLaw);
+
     // Final entropy injection
     for (int i = 0; i < n; ++i) {
         selectedLaw[i] *= std::exp(HEGauss() * 0.08);
@@ -4118,30 +4189,7 @@ static NSString *HEPdfChooseMove(int elo,int ply) {
 NSDictionary *HEDescribeElo(int elo) {
     std::lock_guard<std::recursive_mutex> lock(*HEMutex);
     if (!HEHumanBand(elo)) {
-        if(HEPdfBand(elo)) {
-            const bool have=HEPdfStats->elo==elo && HEPdfStats->moves>0;
-            const int depth=have?HEPdfStats->lastFirstVisibleDepth:-1;
-            const long long depthN=depth>=1&&depth<HE_MAX_TRACKED_DEPTH?
-                HEPdfStats->depthCount[depth]:0;
-            return @{ @"mode": @"PDF candidate move law · uncalibrated ELO",
-                      @"skill": @20,
-                      @"moves": @(have?HEPdfStats->moves:0),
-                      @"targetAEe": @(HEMath::targetError(elo)),
-                      @"expectedAEe": @(have?HEPdfStats->expectedLoss/HEPdfStats->moves:0),
-                      @"observedAEe": @(have?HEPdfStats->observedLoss/HEPdfStats->moves:0),
-                      @"expectedIPR": @(have?HEPdfStats->expectedIPR():0),
-                      @"observedIPR": @(have?HEPdfStats->observedIPR():0),
-                      @"topMoveScoreZ": @(have?HEPdfStats->scoreZ():0),
-                      @"topMoveResidualLag1": @(have?HEPdfStats->lagOne():0),
-                      @"saturatedPositions": @(have?HEPdfStats->saturated:0),
-                      @"firstTopVisibleDepth": @(depth),
-                      @"depthStratumCount": @(depthN),
-                      @"depthTopRate": @(depthN?(double)HEPdfStats->depthTopCount[depth]/depthN:0),
-                      @"depthMeanLoss": @(depthN?HEPdfStats->depthLoss[depth]/depthN:0) };
-        }
-        return @{ @"mode"     : elo < 3190 ? @"Stockfish UCI ELO limit"
-                                              : @"Full strength · no fixed ELO",
-                     @"skill" : @20 };
+        return @{ @"mode": @"Outside HE band", @"skill": @20 };
     }
     HEParams p = HEParamsFor(elo);
     return @{
@@ -4301,11 +4349,10 @@ static BOOL CAPExternalEngineMove(const char *path, const char *fen,
     }
     BOOL success = NO;
     std::string line;
-    BOOL lowElo = stockfish19 && requestedElo < 1320;
-    BOOL pdfElo = stockfish19 && HEPdfBand(requestedElo);
-    int ply = (lowElo || pdfElo) ? CAPFenPly(fen) : -1;
+    BOOL heActive = stockfish19;
+    int ply = heActive ? CAPFenPly(fen) : -1;
     NSString *humanGo = nil;
-    if (lowElo) {
+    if (heActive) {
         BOOL newGame = humanLastElo != requestedElo || humanLastPly < 0 ||
             ply < humanLastPly ||
             (ply <= 1 && humanLastPly > 1);
@@ -4355,90 +4402,53 @@ static BOOL CAPExternalEngineMove(const char *path, const char *fen,
         if (stockfish19) HEInvalidateConfiguration();
     }
     if (stockfish19) {
-        // The engine process is reused, so slider and engine-mode transitions
-        // must restore the corresponding UCI options.
-        int uciElo = requestedElo;
-        if (!lowElo && cachedThreads != 2) {
-            if (!CAPWrite(input[1], "setoption name Threads value 2\n")) goto done;
-            cachedThreads = 2;
+        // All ELOs use the HE system with MultiPV — unified path
+        for (NSString *command in HEConfigureCommands(requestedElo)) {
+            if ([command hasPrefix:@"go "]) {
+                humanGo = command;
+            } else if ([command isEqualToString:@"setoption name Threads value 1"]) {
+                if (cachedThreads != 1) {
+                    if (!CAPWrite(input[1], "setoption name Threads value 1\n")) goto done;
+                    cachedThreads = 1;
+                }
+            } else if (!CAPWrite(input[1], std::string(command.UTF8String) + "\n")) goto done;
         }
-        if (lowElo) {
-            for (NSString *command in HEConfigureCommands(requestedElo)) {
-                if ([command hasPrefix:@"go "]) {
-                    humanGo = command;
-                } else if ([command isEqualToString:@"setoption name Threads value 1"]) {
-                    if (cachedThreads != 1) {
-                        if (!CAPWrite(input[1], "setoption name Threads value 1\n")) goto done;
-                        cachedThreads = 1;
-                    }
-                } else if (!CAPWrite(input[1], std::string(command.UTF8String) + "\n")) goto done;
-            }
-            if (!humanGo) goto done;
-            HEResetLines();
-            NSLog(@"[ChessAssistantPro] Stockfish human band ELO=%d ply=%d %@",
-                  requestedElo, ply, humanGo);
-        } else if (pdfElo) {
-            // Full-strength evaluations from one depth, sampled by the PDF
-            // law. Never reuse the low-Elo or high-Elo UCI option state.
-            HEInvalidateConfiguration();
-            if (!CAPWrite(input[1], "setoption name UCI_LimitStrength value false\n") ||
-                !CAPWrite(input[1], "setoption name Skill Level value 20\n") ||
-                !CAPWrite(input[1], "setoption name MultiPV value 16\n")) goto done;
-            HEResetLines();
-            NSLog(@"[ChessAssistantPro] PDF move law preset=%d; searching 16 lines",requestedElo);
-        } else {
-            // Preserve the original 2000–3200 UCI path. Reset the sampled
-            // modes' options if the slider later returns to either band.
-            HEInvalidateConfiguration();
-            if (!CAPWrite(input[1], "setoption name MultiPV value 1\n") ||
-                !CAPWrite(input[1], "setoption name Skill Level value 20\n") ||
-                !CAPWrite(input[1], std::string("setoption name UCI_LimitStrength value ") +
-                                    (requestedElo >= 3190 ? "false\n" : "true\n"))) goto done;
-            if (requestedElo < 3190 &&
-                !CAPWrite(input[1], "setoption name UCI_Elo value " +
-                                    std::to_string(uciElo) + "\n")) goto done;
-            NSLog(@"[ChessAssistantPro] Stockfish preset=%d UCI_Elo=%@ MultiPV=1",
-                  requestedElo, requestedElo >= 3190 ? @"full strength" : @(uciElo));
-        }
+        if (!humanGo) goto done;
+        HEResetLines();
+        NSLog(@"[ChessAssistantPro] HE band ELO=%d ply=%d %@",
+              requestedElo, ply, humanGo);
     }
     if (!CAPWrite(input[1], "isready\n") || !CAPWaitForLine(output[0], "readyok", deadline)) goto done;
     if (!CAPWrite(input[1], std::string("position fen ") + fen + "\n")) goto done;
-    if (!CAPWrite(input[1], lowElo ? std::string(humanGo.UTF8String) + "\n" :
-                          (pdfElo ? "go depth 12 movetime 1200\n" :
-                           (stockfish19 ? "go movetime 200\n" : "go depth 16\n")))) goto done;
-    deadline = CFAbsoluteTimeGetCurrent() + (stockfish19 ? 3.0 : 15.0);
+    if (!CAPWrite(input[1], heActive ? std::string(humanGo.UTF8String) + "\n" :
+                           "go depth 16\n")) goto done;
+    deadline = CFAbsoluteTimeGetCurrent() + (stockfish19 ? 5.0 : 15.0);
     while (CAPReadLine(output[0], line, deadline)) {
         if (line.find("CRITICAL ERROR") != std::string::npos) break;
         if (line.compare(0, 9, "bestmove ") != 0) {
-            if (lowElo || pdfElo) HEParseInfo(line.c_str());
+            if (heActive) HEParseInfo(line.c_str());
             continue;
         }
         size_t end = line.find(' ', 9);
         bestMove = line.substr(9, end == std::string::npos ? end : end - 9);
         success = CAPUciMove(bestMove);
-        if (success && (lowElo || pdfElo)) {
+        if (success && heActive) {
             if (humanLastFen == fen && humanLastElo == requestedElo &&
                 CAPUciMove(humanLastMove)) {
                 bestMove = humanLastMove;
             } else {
-                NSString *chosen = lowElo ?
-                    HEChooseMove(fen, MAX(ply, 0), requestedElo) :
-                    HEPdfChooseMove(requestedElo,ply);
+                NSString *chosen = HEChooseMove(fen, MAX(ply, 0), requestedElo);
                 if (chosen && CAPUciMove(chosen.UTF8String)) {
                     bestMove = chosen.UTF8String;
                 } else {
-                    NSLog(@"[ChessAssistantPro] %@ choice unavailable ELO=%d ply=%d lines=%d; using engine bestmove",
-                          lowElo ? @"Human" : @"PDF",requestedElo,ply,HELineCount);
+                    NSLog(@"[ChessAssistantPro] HE choice unavailable ELO=%d ply=%d lines=%d; using engine bestmove",
+                          requestedElo,ply,HELineCount);
                 }
                 humanLastFen = fen;
                 humanLastMove = bestMove;
                 humanLastPly = ply;
                 humanLastElo = requestedElo;
             }
-        } else if (success && stockfish19) {
-            // Returning from a high-Elo search must not reuse an old sampled
-            // position when the slider changes back to a candidate-law mode.
-            humanLastElo=-1;
         }
         break;
     }
@@ -4504,12 +4514,12 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
         std::string move;
         BOOL found = NO;
         @try {
-            if (useTriumviratus)
+            // Always use Stockfish for MultiPV analysis + HE, regardless of engine selection
+            found = CAPExternalEngineMove(kStockfish19Path, position.UTF8String,
+                                          YES, requestedElo, move);
+            if (!found && useTriumviratus)
                 found = CAPExternalEngineMove(kTriumviratusPath, position.UTF8String,
                                               NO, requestedElo, move);
-            if (!found)
-                found = CAPExternalEngineMove(kStockfish19Path, position.UTF8String,
-                                              YES, requestedElo, move);
         } @catch (NSException *exception) {
             NSLog(@"[ChessAssistantPro] External engine failed: %@", exception);
         }
@@ -4768,9 +4778,8 @@ static void CAPSetEloPanelLabels(id panel, int elo) {
     UILabel *value = CAPPanelEloLabel(panel, "_eloValue");
     UILabel *tier = CAPPanelEloLabel(panel, "_eloTier");
     value.text = [NSString stringWithFormat:@"%d", elo];
-    tier.text = elo < 1320 ? @"Human-like" :
-        (HEPdfBand(elo) ? @"PDF move law" :
-         (elo >= 3190 ? @"Maximum" : @"Stockfish 19"));
+    tier.text = elo >= 3190 ? @"Maximum · HE" :
+        [NSString stringWithFormat:@"HE · %d", elo];
 }
 
 static BOOL CAPImageContainsRange(const struct mach_header_64 *header,
@@ -4818,24 +4827,12 @@ static void CAPSyncOriginalEloGlobal(int elo) {
 static void CAPUpdateStockfishSkillUI(id panel, int elo) {
     UILabel *label = objc_getAssociatedObject(panel, &kStockfishSkillLabelKey);
     if (!label) return;
-    if (elo >= 3190) {
-        label.text = @"Max · Skill 20/20";
-        label.accessibilityLabel = @"Stockfish 19 full strength, skill level 20 of 20, no fixed Elo rating";
-    } else if (HEPdfBand(elo)) {
-        label.text = [NSString stringWithFormat:@"%d · PDF move law",elo];
-        label.accessibilityLabel = [NSString stringWithFormat:
-            @"Stockfish 19 candidate move law at preset %d; rating not calibrated, search skill 20 of 20",elo];
-    } else if (elo >= 1320) {
-        label.text = [NSString stringWithFormat:@"%d · UCI Elo", elo];
-        label.accessibilityLabel = [NSString stringWithFormat:
-            @"Stockfish 19 UCI ELO limit %d, search skill level 20 of 20",
-            elo];
-    } else {
+    {
         NSDictionary *profile = HEDescribeElo(elo);
-        label.text = [NSString stringWithFormat:@"%d · Human mix · Depth %@",
+        label.text = [NSString stringWithFormat:@"%d · HE · Depth %@",
                       elo, profile[@"depth"] ?: @"?"];
         label.accessibilityLabel = [NSString stringWithFormat:
-            @"Stockfish 19 uncalibrated human move profile %d, depth %@, up to %@ scored moves; engine search skill 20 of 20",
+            @"Human Emulation engine ELO %d, depth %@, MultiPV %@",
             elo, profile[@"depth"] ?: @"?", profile[@"multipv"] ?: @"?"];
     }
 }

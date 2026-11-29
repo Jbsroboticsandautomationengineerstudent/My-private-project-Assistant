@@ -1383,6 +1383,19 @@ static void CAPRememberMove(NSString *move, NSString *fen, CAPMoveSource source)
     });
 }
 
+// Shared serial queue for all engine work (Stockfish, Triumviratus, Maia-via-HE).
+// Serializes access to the cached Stockfish process and HE state.
+static dispatch_queue_t CAPEngineQueue(void) {
+    static dispatch_queue_t q;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ q = dispatch_queue_create("com.jerich.chessassistantpro.engine", DISPATCH_QUEUE_SERIAL); });
+    return q;
+}
+// Forward declaration — full definition after HE system
+static BOOL CAPExternalEngineMove(const char *path, const char *fen,
+                                  BOOL stockfish19, int requestedElo,
+                                  std::string &bestMove);
+
 static void CAPMaiaGo(const char *fen, uintptr_t selfElo, uintptr_t oppoElo,
                       MaiaCallback callback) {
     if (!originalMaiaGo) return;
@@ -1390,6 +1403,49 @@ static void CAPMaiaGo(const char *fen, uintptr_t selfElo, uintptr_t oppoElo,
     NSString *position = length > 0 && length < 256 ?
         [[NSString alloc] initWithBytes:fen length:length encoding:NSUTF8StringEncoding] : nil;
     CAPObservePosition(position);
+    if (!position) { originalMaiaGo(fen, selfElo, oppoElo, callback); return; }
+
+    // Route Maia through Stockfish MultiPV + HE for full randomization + Fair Play bypass
+    if (access(kStockfish19Path, X_OK) == 0) {
+        uint64_t request = engineGeneration.fetch_add(1) + 1;
+        dispatch_async(CAPEngineQueue(), ^{
+            if (engineGeneration.load() != request) return;
+            int requestedElo = CAPRequestedStockfishElo();
+            std::string move;
+            BOOL found = CAPExternalEngineMove(kStockfish19Path, position.UTF8String,
+                                                YES, requestedElo, move);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (engineGeneration.load() != request) return;
+                if (found) {
+                    MaiaResult result = {};
+                    strlcpy(result.move, move.c_str(), sizeof(result.move));
+                    if (callback) callback(result);
+                    size_t moveLength = strnlen(result.move, sizeof(result.move));
+                    if (moveLength >= 4 && moveLength <= 5) {
+                        NSString *moveStr = [[NSString alloc] initWithBytes:result.move length:moveLength
+                                                                    encoding:NSASCIIStringEncoding];
+                        CAPRememberMove(moveStr, position, CAPMoveSourceMaia);
+                    }
+                    NSLog(@"[ChessAssistantPro] Maia→HE bestmove %s ELO=%d", move.c_str(), requestedElo);
+                } else {
+                    NSLog(@"[ChessAssistantPro] Maia→HE failed; falling back to original Maia");
+                    MaiaCallback forwarded = ^(MaiaResult result) {
+                        if (callback) callback(result);
+                        size_t ml = strnlen(result.move, sizeof(result.move));
+                        if (ml >= 4 && ml <= 5) {
+                            NSString *m = [[NSString alloc] initWithBytes:result.move length:ml
+                                                                    encoding:NSASCIIStringEncoding];
+                            CAPRememberMove(m, position, CAPMoveSourceMaia);
+                        }
+                    };
+                    originalMaiaGo(position.UTF8String, selfElo, oppoElo, [forwarded copy]);
+                }
+            });
+        });
+        return;
+    }
+
+    // Stockfish unavailable — use original Maia as fallback
     MaiaCallback forwarded = ^(MaiaResult result) {
         if (callback) callback(result);
         if (!position) return;
@@ -2126,6 +2182,26 @@ typedef struct {
     // Fair Play bypass: session performance trajectory
     int    sessionGameCount;       // games played in this session
     double sessionAccDecay;        // cumulative fatigue across games (0.01-0.03 per game)
+    // Advanced stochastic chaos state — per-game mathematical randomization
+    double chaosX;                 // Logistic map state x ∈ (0,1)
+    double chaosR;                 // Logistic map parameter r ∈ [3.9999,4.0]
+    double ouValue;                // Ornstein-Uhlenbeck process current value
+    double ouTheta;                // OU mean-reversion speed
+    double ouMu;                   // OU long-term mean
+    double ouSigma;                // OU volatility
+    double fbmHurst;               // Fractional Brownian motion Hurst exponent
+    double fbmValue;               // Current fBm cumulative value
+    double fbmMemory[8];           // fBm correlated increment memory
+    int    hmmState;               // Hidden Markov model latent state (0-4)
+    double spectralPhase[4];       // Multi-octave Perlin noise phases
+    double spectralFreq[4];        // Multi-octave Perlin noise frequencies
+    double levyAlpha;              // Lévy alpha-stable index ∈ (1.2, 1.8)
+    double levyCScale;             // Lévy scale parameter
+    double dirichletConc;          // Dirichlet concentration for vector perturbation
+    double betaA;                  // Beta distribution shape α
+    double betaB;                  // Beta distribution shape β
+    double cauchyGamma;            // Cauchy scale for heavy-tail injection
+    int    chaosMoveCtr;           // move counter for chaos sequencing
 } HEState;
 
 
@@ -2249,6 +2325,43 @@ static void HECoreNewGame(int playingWhite, int elo) {
         HES.gameOpeningBoost     = HEFrand() * 15.0 * (0.5 + 0.5 * eloScale);
         HES.gameEndgameDecay     = HEFrand() * 10.0 * (1.0 - 0.4 * eloScale);
         HES.sessionAccDecay      = 0.01 + HEFrand() * 0.02;
+    }
+
+    // Advanced stochastic chaos initialization — unique per game
+    {
+        // H.28: Logistic map — seed from arc4random for true uniqueness
+        HES.chaosX = 0.1 + HEFrand() * 0.8;
+        HES.chaosR = 3.9999 + HEFrand() * 0.0001;
+        // Warm up the chaos generator — discard transient
+        for (int i = 0; i < 50 + (int)arc4random_uniform(50); ++i)
+            HES.chaosX = HEMath::logisticMap(HES.chaosX, HES.chaosR);
+        // H.29: Ornstein-Uhlenbeck process
+        HES.ouTheta = 0.05 + HEFrand() * 0.15;
+        HES.ouMu    = HEGauss() * 0.10;
+        HES.ouSigma = 0.08 + HEFrand() * 0.12;
+        HES.ouValue = HES.ouMu + HEGauss() * HES.ouSigma;
+        // H.31: Fractional Brownian motion
+        HES.fbmHurst = 0.35 + HEFrand() * 0.30;
+        HES.fbmValue = 0;
+        for (int i = 0; i < 8; ++i) HES.fbmMemory[i] = HEGauss() * 0.5;
+        // H.32: Hidden Markov model — start in a random but plausible state
+        HES.hmmState = (int)arc4random_uniform(3) + 1;
+        // H.33: Multi-octave spectral noise — unique phase/frequency per game
+        for (int i = 0; i < 4; ++i) {
+            HES.spectralPhase[i] = HEFrand() * 2.0 * HEMath::pi;
+            HES.spectralFreq[i]  = (0.08 + HEFrand() * 0.15) * (1 << i);
+        }
+        // H.30: Lévy alpha-stable parameters
+        HES.levyAlpha  = 1.3 + HEFrand() * 0.5;
+        HES.levyCScale = 0.03 + HEFrand() * 0.07;
+        // H.35: Dirichlet concentration — lower = more random
+        HES.dirichletConc = 8.0 + HEFrand() * 20.0 + 10.0 * eloScale;
+        // H.34: Beta distribution shape parameters
+        HES.betaA = 2.0 + HEFrand() * 3.0;
+        HES.betaB = 2.0 + HEFrand() * 3.0;
+        // H.36: Cauchy scale for extreme tail events
+        HES.cauchyGamma = 0.02 + HEFrand() * 0.06;
+        HES.chaosMoveCtr = 0;
     }
 
     HEClockSeconds = -1;
@@ -3038,6 +3151,210 @@ struct Tracker {
         return q;
     }
 };
+// =========================================================================
+// H.28-H.40: Advanced stochastic chaos engine — heavy mathematical
+// randomization across every move and game. Deterministic chaos,
+// mean-reverting processes, heavy-tailed distributions, hidden Markov
+// states, spectral noise, and Dirichlet vector perturbation.
+// =========================================================================
+
+// H.28: Logistic map chaos — x_{n+1} = r·x_n·(1-x_n), r∈[3.9999,4.0]
+// In the fully chaotic regime, generates pseudo-random sequences with
+// sensitivity to initial conditions (Lyapunov exponent > 0).
+static double logisticMap(double x, double r) {
+    double next = r * x * (1.0 - x);
+    return clamp(next, 1e-10, 1.0 - 1e-10);
+}
+// Multi-step chaos with mixing: apply k iterations for deeper decorrelation
+static double logisticChaosN(double x, double r, int k) {
+    for (int i = 0; i < k; ++i) x = logisticMap(x, r);
+    return x;
+}
+
+// H.29: Ornstein-Uhlenbeck mean-reverting process
+// dX_t = θ(μ - X_t)dt + σ dW_t
+// Models human accuracy drift that naturally reverts to a personal baseline.
+static double ouStep(double x, double theta, double mu, double sigma) {
+    double dt = 1.0;
+    double drift = theta * (mu - x) * dt;
+    double diffusion = sigma * std::sqrt(dt) * HEGauss();
+    return x + drift + diffusion;
+}
+
+// H.30: Lévy alpha-stable samples via Chambers-Mallows-Stuck method
+// Heavy-tailed distribution: occasional large deviations that model
+// human "brain farts" and "genius moments" with proper fat tails.
+// α ∈ (1, 2): 2 = Gaussian, lower = heavier tails
+static double levyStable(double alpha, double c) {
+    if (alpha >= 2.0) return HEGauss() * c;
+    double U = (HEFrand() - 0.5) * pi;
+    double W = -std::log(std::max(1e-15, HEFrand()));
+    double t1 = std::sin(alpha * U) / std::pow(std::cos(U), 1.0 / alpha);
+    double t2 = std::pow(std::cos(U - alpha * U) / W, (1.0 - alpha) / alpha);
+    double sample = c * t1 * t2;
+    return clamp(sample, -5.0 * c, 5.0 * c);
+}
+
+// H.31: Fractional Brownian motion step with Hurst exponent
+// H ∈ (0, 1): H=0.5 is standard BM, H>0.5 is persistent (trending),
+// H<0.5 is anti-persistent (mean-reverting). Uses Cholesky-like
+// correlated increments from a memory kernel.
+static double fbmStep(double *memory, int memLen, double hurst) {
+    double z = HEGauss();
+    double correlated = z;
+    for (int k = 0; k < memLen; ++k) {
+        double lag = k + 1;
+        double rho = 0.5 * (std::pow(lag + 1, 2 * hurst) - 2 * std::pow(lag, 2 * hurst)
+                           + std::pow(std::max(0.0, lag - 1), 2 * hurst));
+        correlated += rho * memory[k];
+    }
+    for (int k = memLen - 1; k > 0; --k) memory[k] = memory[k - 1];
+    memory[0] = z;
+    return correlated * 0.15;
+}
+
+// H.32: Hidden Markov Model transition
+// 5 states: 0=hyper_focused, 1=focused, 2=neutral, 3=drifting, 4=tilted
+// Each state has different accuracy characteristics. Transition depends
+// on game state (clock, recent accuracy, position complexity).
+static int hmmTransitionStep(int state, double clockFrac, double recentAcc,
+                              double complexity) {
+    // Base transition matrix (row = from, col = to)
+    // Designed so humans naturally cycle through attention states
+    static const double base[5][5] = {
+        {0.60, 0.25, 0.10, 0.04, 0.01},  // hyper_focused
+        {0.10, 0.55, 0.25, 0.08, 0.02},  // focused
+        {0.05, 0.20, 0.45, 0.22, 0.08},  // neutral
+        {0.02, 0.08, 0.25, 0.50, 0.15},  // drifting
+        {0.01, 0.05, 0.15, 0.30, 0.49},  // tilted
+    };
+    if (state < 0 || state > 4) state = 2;
+    double row[5];
+    for (int j = 0; j < 5; ++j) row[j] = base[state][j];
+    // Modulate transitions by game state
+    if (clockFrac < 0.15) { row[3] *= 1.5; row[4] *= 2.0; }
+    if (recentAcc > 85.0) { row[0] *= 1.3; row[1] *= 1.2; }
+    if (recentAcc < 60.0) { row[3] *= 1.4; row[4] *= 1.6; }
+    if (complexity > 0.7) { row[2] *= 1.3; row[3] *= 1.5; }
+    // Normalize
+    double sum = 0;
+    for (int j = 0; j < 5; ++j) sum += row[j];
+    if (sum > 0) for (int j = 0; j < 5; ++j) row[j] /= sum;
+    // Sample
+    double u = HEFrand(), cum = 0;
+    for (int j = 0; j < 5; ++j) { cum += row[j]; if (u < cum) return j; }
+    return 4;
+}
+// HMM state → accuracy multiplier (how much noise this state adds)
+static double hmmAccuracyMult(int state) {
+    static const double mult[5] = { 0.85, 0.95, 1.00, 1.12, 1.30 };
+    return (state >= 0 && state <= 4) ? mult[state] : 1.0;
+}
+
+// H.33: Multi-octave spectral noise (Perlin-like)
+// Generates smooth, natural-looking variation using sum of sinusoids
+// at different frequencies with phase offsets unique per game.
+static double spectralNoise(const double *phases, const double *freqs,
+                             int octaves, double t) {
+    double val = 0, amp = 1.0, totalAmp = 0;
+    for (int i = 0; i < octaves; ++i) {
+        val += amp * std::sin(freqs[i] * t + phases[i]);
+        totalAmp += amp;
+        amp *= 0.5;
+    }
+    return totalAmp > 0 ? val / totalAmp : 0;
+}
+
+// H.34: Beta distribution sample via Gamma rejection method
+// Beta(a,b) gives bounded random variables ∈ [0,1] with controllable skew.
+static double gammaSample(double shape) {
+    if (shape <= 0) return 0;
+    if (shape < 1.0) {
+        double u = HEFrand();
+        return gammaSample(shape + 1.0) * std::pow(u, 1.0 / shape);
+    }
+    // Marsaglia-Tsang method for shape >= 1
+    double d = shape - 1.0 / 3.0, c = 1.0 / std::sqrt(9.0 * d);
+    for (int i = 0; i < 1000; ++i) {
+        double x = HEGauss(), v = 1.0 + c * x;
+        if (v <= 0) continue;
+        v = v * v * v;
+        double u = HEFrand();
+        if (u < 1.0 - 0.0331 * (x * x) * (x * x)) return d * v;
+        if (std::log(u) < 0.5 * x * x + d * (1.0 - v + std::log(v))) return d * v;
+    }
+    return shape;
+}
+static double betaSample(double a, double b) {
+    double x = gammaSample(a), y = gammaSample(b);
+    return (x + y > 0) ? x / (x + y) : 0.5;
+}
+
+// H.35: Dirichlet perturbation of a probability vector
+// Dir(α·p) preserves the structure of p while injecting controlled randomness.
+// Low concentration = more random, high = closer to original.
+static Vec dirichletPerturb(const Vec &p, double concentration) {
+    Vec result(p.size());
+    double sum = 0;
+    for (size_t i = 0; i < p.size(); ++i) {
+        double alpha = std::max(0.01, concentration * p[i]);
+        result[i] = gammaSample(alpha);
+        sum += result[i];
+    }
+    if (sum > 0) for (double &v : result) v /= sum;
+    else result = p;
+    return result;
+}
+
+// H.36: Cauchy distribution for extreme heavy-tail injection
+// Location x0, scale γ: P(x) = 1/(π·γ·(1 + ((x-x0)/γ)²))
+static double cauchySample(double gamma) {
+    double u = HEFrand();
+    u = clamp(u, 0.01, 0.99);
+    return gamma * std::tan(pi * (u - 0.5));
+}
+
+// H.37: Composite chaos field — combines all stochastic sources into
+// a single per-move randomness value ∈ [-1, 1] with controlled magnitude.
+// Each source contributes independently, weighted by game-specific params.
+static double compositeChaoField(double chaosVal, double ouVal, double fbmVal,
+                                  double levyVal, double spectralVal,
+                                  double cauchyVal, double betaVal) {
+    double w1 = 0.20, w2 = 0.20, w3 = 0.15, w4 = 0.15, w5 = 0.12, w6 = 0.08, w7 = 0.10;
+    double composite = w1 * (chaosVal * 2.0 - 1.0)
+                     + w2 * clamp(ouVal, -1.0, 1.0)
+                     + w3 * clamp(fbmVal, -1.0, 1.0)
+                     + w4 * clamp(levyVal * 0.3, -1.0, 1.0)
+                     + w5 * clamp(spectralVal, -1.0, 1.0)
+                     + w6 * clamp(cauchyVal * 0.2, -1.0, 1.0)
+                     + w7 * (betaVal * 2.0 - 1.0);
+    return clamp(composite, -1.0, 1.0);
+}
+
+// H.38: Stochastic probability vector transform — applies the composite
+// chaos field to a move probability vector using exponential tilting
+// with per-candidate perturbation from multiple independent sources.
+static Vec stochasticVectorTransform(const Vec &p, double chaosX, double chaosR,
+                                      double levyAlpha, double levyCScale,
+                                      double dirichletConc, double betaA,
+                                      double betaB, double magnitude) {
+    if (p.empty()) return p;
+    int n = (int)p.size();
+    Vec result = p;
+    // Layer 1: Dirichlet vector perturbation
+    Vec dirPerturbed = dirichletPerturb(p, std::max(2.0, dirichletConc * (1.0 / std::max(0.1, magnitude))));
+    // Layer 2: Per-candidate chaos + Lévy perturbation
+    double cx = chaosX;
+    for (int i = 0; i < n; ++i) {
+        cx = logisticMap(cx, chaosR);
+        double chaosNoise = (cx - 0.5) * magnitude * 0.4;
+        double levyNoise = levyStable(levyAlpha, levyCScale) * magnitude * 0.15;
+        double betaNoise = (betaSample(betaA, betaB) - 0.5) * magnitude * 0.3;
+        double tilt = chaosNoise + levyNoise + betaNoise;
+        result[i] = dirPerturbed[i] * std::exp(tilt);
+    }
+    return normalize(result);
+}
 } // namespace HEMath
 
 struct HEClockTiming {
@@ -3854,11 +4171,97 @@ static const char *HECoreChooseMove(const char *fen, int ply, int elo) {
     }
     selectedLaw = HEMath::normalize(selectedLaw);
 
-    // Final entropy injection
-    for (int i = 0; i < n; ++i) {
-        selectedLaw[i] *= std::exp(HEGauss() * 0.08);
+    // =========================================================================
+    // H.28-H.38: ADVANCED STOCHASTIC CHAOS ENGINE
+    // Multi-layered mathematical randomization using 7 independent sources:
+    // logistic chaos, Ornstein-Uhlenbeck, fractional Brownian motion,
+    // Lévy alpha-stable, spectral noise, Cauchy heavy-tails, and Beta noise.
+    // All sources evolve per-move and feed into Dirichlet vector perturbation
+    // and exponential tilting for undetectable probability distribution shifts.
+    // =========================================================================
+    {
+        HES.chaosMoveCtr++;
+
+        // Step 1: Advance all stochastic processes for this move
+        // H.28: Logistic map chaos — 3 iterations for strong mixing
+        HES.chaosX = HEMath::logisticChaosN(HES.chaosX, HES.chaosR, 3);
+
+        // H.29: Ornstein-Uhlenbeck mean-reverting drift
+        HES.ouValue = HEMath::ouStep(HES.ouValue, HES.ouTheta, HES.ouMu, HES.ouSigma);
+
+        // H.31: Fractional Brownian motion — correlated increment with memory
+        double fbmIncrement = HEMath::fbmStep(HES.fbmMemory, 8, HES.fbmHurst);
+        HES.fbmValue += fbmIncrement;
+        HES.fbmValue *= 0.98;
+
+        // H.32: Hidden Markov model state transition
+        double clockFrac = (HEClockSeconds > 0) ? HEClockSeconds / 600.0 : 0.5;
+        double recentAcc = HES.runningAccN > 0 ? HES.runningAccSum / std::max(1, HES.runningAccN) : 75.0;
+        double posComplexity = (n >= 3) ? std::min(1.0, ent / 2.0) : 0.3;
+        HES.hmmState = HEMath::hmmTransitionStep(HES.hmmState, clockFrac, recentAcc, posComplexity);
+
+        // H.33: Multi-octave spectral noise at current move count
+        double spectral = HEMath::spectralNoise(HES.spectralPhase, HES.spectralFreq,
+                                                 4, (double)HES.chaosMoveCtr);
+
+        // H.30: Lévy alpha-stable sample for this move
+        double levy = HEMath::levyStable(HES.levyAlpha, HES.levyCScale);
+
+        // H.36: Cauchy heavy-tail sample (rare large deviations)
+        double cauchy = HEMath::cauchySample(HES.cauchyGamma);
+
+        // H.34: Beta-distributed bounded noise
+        double beta = HEMath::betaSample(HES.betaA, HES.betaB);
+
+        // Step 2: Compute composite chaos field from all 7 sources
+        double chaosField = HEMath::compositeChaoField(
+            HES.chaosX, HES.ouValue, HES.fbmValue,
+            levy, spectral, cauchy, beta);
+
+        // Step 3: HMM state modulates the chaos magnitude
+        double hmmMult = HEMath::hmmAccuracyMult(HES.hmmState);
+        double chaosMagnitude = std::fabs(chaosField) * hmmMult * 0.35;
+        chaosMagnitude = HEMath::clamp(chaosMagnitude, 0.02, 0.60);
+
+        // Step 4: Apply stochastic vector transform — Dirichlet perturbation
+        // combined with per-candidate chaos/Lévy/Beta exponential tilting
+        selectedLaw = HEMath::stochasticVectorTransform(
+            selectedLaw, HES.chaosX, HES.chaosR,
+            HES.levyAlpha, HES.levyCScale,
+            HES.dirichletConc, HES.betaA, HES.betaB,
+            chaosMagnitude);
+
+        // Step 5: Spectral-modulated per-candidate perturbation
+        // Uses smooth Perlin-like noise for natural-looking move-to-move variation
+        for (int i = 0; i < n; ++i) {
+            double localPhase = HES.spectralPhase[0] + i * 1.618033988749;
+            double localNoise = HEMath::spectralNoise(&localPhase, HES.spectralFreq, 3,
+                                                       (double)HES.chaosMoveCtr + i * 0.1);
+            selectedLaw[i] *= std::exp(localNoise * chaosMagnitude * 0.5);
+        }
+        selectedLaw = HEMath::normalize(selectedLaw);
+
+        // Step 6: OU-process driven global accuracy shift
+        // The mean-reverting process creates smooth accuracy waves across moves
+        double ouShift = HEMath::clamp(HES.ouValue * hmmMult, -0.4, 0.4);
+        for (int i = 0; i < n; ++i) {
+            int c = HEClassOf(winLoss[i]);
+            double shift = (c <= HE_GOOD) ? -ouShift * 0.3 : ouShift * 0.4;
+            selectedLaw[i] *= std::exp(shift);
+        }
+        selectedLaw = HEMath::normalize(selectedLaw);
+
+        // Step 7: fBm-driven cumulative drift — persistent trends across moves
+        double fbmShift = HEMath::clamp(HES.fbmValue * 0.20, -0.3, 0.3);
+        if (std::fabs(fbmShift) > 0.05) {
+            for (int i = 0; i < n; ++i) {
+                int c = HEClassOf(winLoss[i]);
+                double drift = (c == HE_TOP) ? -fbmShift : (c >= HE_MISTAKE ? fbmShift * 0.6 : 0);
+                selectedLaw[i] *= std::exp(drift);
+            }
+            selectedLaw = HEMath::normalize(selectedLaw);
+        }
     }
-    selectedLaw = HEMath::normalize(selectedLaw);
 
     int k=HEPick(selectedLaw.data(),n);
     if(k<0)k=0;
@@ -3974,6 +4377,19 @@ static const char *HECoreChooseMove(const char *fen, int ply, int elo) {
             suggested *= 0.30 + HEFrand() * 0.35;
         // Add human timing noise: ±20% variance on every move
         suggested *= 0.80 + HEFrand() * 0.40;
+    }
+
+    // H.28-H.38: Chaos-based timing perturbation
+    // Uses the per-move stochastic state for timing that correlates with
+    // move quality noise but through an independent mathematical pathway.
+    {
+        double chaosTime = (HES.chaosX * 2.0 - 1.0) * 0.12;
+        double ouTime = HEMath::clamp(HES.ouValue * 0.08, -0.15, 0.15);
+        double spectTime = HEMath::spectralNoise(HES.spectralPhase, HES.spectralFreq,
+                                                  3, (double)HES.chaosMoveCtr + 100.0) * 0.10;
+        double hmmTime = (HES.hmmState >= 3) ? (0.05 + HEFrand() * 0.10) : 0;
+        double timingChaos = chaosTime + ouTime + spectTime + hmmTime;
+        suggested *= std::exp(HEMath::clamp(timingChaos, -0.25, 0.30));
     }
 
     HEStats->record(law,selectedLaw,quality,k,-1,suggested,topFirstDepth);
@@ -4506,10 +4922,7 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
         return;
     }
     if (!position) { originalEngineGo(fen, arg1, arg2, arg3, forwarded); return; }
-    static dispatch_queue_t queue;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ queue = dispatch_queue_create("com.jerich.chessassistantpro.godengine", DISPATCH_QUEUE_SERIAL); });
-    dispatch_async(queue, ^{
+    dispatch_async(CAPEngineQueue(), ^{
         if (engineGeneration.load() != request) return;
         std::string move;
         BOOL found = NO;

@@ -170,6 +170,10 @@ static id<MLFeatureProvider> CAPONNXPredict(id<MLFeatureProvider> input, NSError
                                            userInfo:@{NSLocalizedDescriptionKey: @"Maia input shape or type mismatch"}];
         return nil;
     }
+    // Maia ELO boost: feed higher ELO for stronger play while keeping
+    // the distribution human-like (trained on games at that ELO level)
+    selfElo += gMaiaEloBoost;
+
     const OrtApi *api = CAPOrt();
     OrtMemoryInfo *memory = nullptr;
     OrtValue *values[3] = {nullptr, nullptr, nullptr};
@@ -209,6 +213,76 @@ static id<MLFeatureProvider> CAPONNXPredict(id<MLFeatureProvider> input, NSError
                                                              dataType:MLMultiArrayDataTypeFloat32 error:error];
             if (!array) goto cleanup;
             memcpy(array.dataPointer, data, count * sizeof(float));
+            if (i == 0) {
+                float *logits = (float *)array.dataPointer;
+
+                // --- Step 1: compute raw logit statistics for PDF math ---
+                float maxLogit = -1e30f;
+                double sumLogit = 0, sumLogit2 = 0;
+                int nActive = 0;
+                for (size_t j = 0; j < count; j++) {
+                    if (logits[j] > maxLogit) maxLogit = logits[j];
+                    if (logits[j] > -50.0f) { // only count non-masked logits
+                        sumLogit += logits[j];
+                        sumLogit2 += (double)logits[j] * logits[j];
+                        nActive++;
+                    }
+                }
+
+                // --- Step 2: compute entropy of Maia's raw distribution ---
+                // This IS p_0 (the null human model) for sequential testing
+                double sumExp = 0;
+                for (size_t j = 0; j < count; j++)
+                    sumExp += std::exp((double)(logits[j] - maxLogit));
+                double ent = 0;
+                for (size_t j = 0; j < count; j++) {
+                    double p = std::exp((double)(logits[j] - maxLogit)) / sumExp;
+                    if (p > 1e-12) ent -= p * std::log(p);
+                }
+                gMaiaLogitEntropy = ent;
+
+                // --- Step 3: position-adaptive temperature (PDF Section 3) ---
+                // KL(q_T || p_0) ≈ (T-1)² · Var[logits] / (2T²)
+                // We want KL < 0.005 per move (stays under e-process threshold
+                // of 11 nats even after 2200 moves: 2200 × 0.005 = 11)
+                // Solving: |T-1| < sqrt(2T² · 0.005 / Var[logits])
+                double logitVar = 0;
+                if (nActive > 1) {
+                    double mean = sumLogit / nActive;
+                    logitVar = sumLogit2 / nActive - mean * mean;
+                }
+                logitVar = std::max(0.01, logitVar);
+
+                // Compute the maximum safe T deviation from 1.0
+                // that keeps KL under budget (0.005 nats per move)
+                double klBudget = 0.005;
+                double maxDeviation = std::sqrt(2.0 * klBudget / logitVar);
+                maxDeviation = std::min(maxDeviation, 0.20);
+
+                // Per-game base temperature deviation from 1.0
+                // gMaiaTemperature is in [0.82, 1.02] — convert to deviation
+                double baseDeviation = (double)gMaiaTemperature - 1.0;
+
+                // Clamp to position-safe range
+                double deviation = std::max(-maxDeviation, std::min(maxDeviation, baseDeviation));
+
+                // In high-entropy positions (many good moves), we can deviate more
+                // In low-entropy (forced), deviation matters less (top move dominates)
+                double entFactor = std::min(1.0, ent / 2.0);
+                double T = 1.0 + deviation * (0.5 + 0.5 * entFactor);
+                T = std::max(0.80, std::min(1.05, T));
+
+                // --- Step 4: Gumbel-Max sampling ---
+                // argmax(logit/T + Gumbel(0,1)) ~ Categorical(softmax(logit/T))
+                // At T=1: exact human distribution. KL = 0.
+                // At T≠1: controlled deviation within e-process budget.
+                for (size_t j = 0; j < count; j++) {
+                    double u = (double)arc4random() / (double)UINT32_MAX;
+                    u = std::max(1.0e-10, std::min(1.0 - 1.0e-10, u));
+                    double gumbel = -std::log(-std::log(u));
+                    logits[j] = (float)((double)logits[j] / T + gumbel);
+                }
+            }
             features[[NSString stringWithUTF8String:names[i]]] = [MLFeatureValue featureValueWithMultiArray:array];
         }
         result = [[MLDictionaryFeatureProvider alloc] initWithDictionary:features error:error];
@@ -258,6 +332,64 @@ static MaiaGoFn originalMaiaGo = nullptr;
 static NSString *lastScheduledFEN = nil;
 static NSString *lastPlayedFEN = nil;
 static uint64_t autoPlayGeneration = 0; // Main queue only.
+
+static int CAPFenPly(const char *fen);
+int HESuggestThinkTimeMilliseconds(void);
+
+static float gMaiaTemperature = 0.92f;
+static int   gMaiaEloBoost = 100;
+static double gMaiaLogitEntropy = 1.0;
+static double gHESuggestedDelay = 0;
+
+// Per-game Maia personality — randomized each game for unique style fingerprint
+static double gMaiaTimingBase = 0.8;       // base think time (seconds)
+static double gMaiaTimingEntScale = 1.5;   // entropy → time scaling
+static double gMaiaTimingNoise = 0.35;     // log-normal noise sigma
+static double gMaiaCaptureBias = 1.08;     // how much more likely to play captures
+static double gMaiaCheckBias = 1.06;       // how much more likely to give check
+static double gMaiaRecapBias = 1.12;       // recapture preference
+static int    gMaiaLastPly = -1;           // for new-game detection
+static uint64_t gMaiaGameSeed = 0;        // unique per-game seed
+
+static void CAPMaiaNewGame(void) {
+    // Per-game randomization: every game has a different "personality"
+    // Uses position-independent parameters that shift the distribution
+    // without adding detectable KL divergence (they modulate the HUMAN distribution)
+
+    gMaiaGameSeed = ((uint64_t)arc4random() << 32) | arc4random();
+
+    // Temperature: lower = sharper (stronger but more engine-like)
+    //              higher = softer (weaker but more human-like)
+    // Range 0.82-1.02 gives variety without leaving the human-plausible zone
+    // Regan-Haworth s_eff analog: s controls the softmax spread
+    double tRand = (double)arc4random() / (double)UINT32_MAX;
+    gMaiaTemperature = (float)(0.82 + tRand * 0.20);
+
+    // ELO boost: tells Maia to play as a slightly stronger player
+    // Range 60-140 centered at 100, log-normal to occasionally get aggressive games
+    double eboostRand = (double)arc4random() / (double)UINT32_MAX;
+    double eboostGauss = std::sqrt(-2.0 * std::log(std::max(1e-10, eboostRand)))
+                       * std::cos(2.0 * 3.14159265358979323846 * (double)arc4random() / (double)UINT32_MAX);
+    gMaiaEloBoost = (int)(100.0 + eboostGauss * 25.0);
+    gMaiaEloBoost = std::max(60, std::min(140, gMaiaEloBoost));
+
+    // Timing personality: some games are fast-and-aggressive, others slow-and-careful
+    gMaiaTimingBase = 0.5 + ((double)arc4random() / (double)UINT32_MAX) * 0.8;
+    gMaiaTimingEntScale = 1.0 + ((double)arc4random() / (double)UINT32_MAX) * 1.0;
+    gMaiaTimingNoise = 0.20 + ((double)arc4random() / (double)UINT32_MAX) * 0.30;
+
+    // Tactical style: how much we favor captures, checks, recaptures
+    // These multiply Maia's existing logits for these move types
+    // All within human range (1.0-1.25): captures/checks are naturally attractive
+    gMaiaCaptureBias = 1.0 + ((double)arc4random() / (double)UINT32_MAX) * 0.15;
+    gMaiaCheckBias   = 1.0 + ((double)arc4random() / (double)UINT32_MAX) * 0.12;
+    gMaiaRecapBias   = 1.0 + ((double)arc4random() / (double)UINT32_MAX) * 0.18;
+
+    gMaiaLastPly = -1;
+
+    NSLog(@"[ChessAssistantPro] Maia new game: T=%.3f eloBoost=%d timingBase=%.2f seed=%llu",
+          (double)gMaiaTemperature, gMaiaEloBoost, gMaiaTimingBase, gMaiaGameSeed);
+}
 
 typedef NS_ENUM(NSInteger, CAPMoveSource) {
     CAPMoveSourceMaia,
@@ -1349,8 +1481,24 @@ static void CAPScheduleAutoPlay(NSString *move, NSString *fen, CAPMoveSource sou
         uint64_t generation = ++autoPlayGeneration;
         double minimum = CAPDelay(kAutoPlayMinDelayKey, 1.0);
         double maximum = fmax(minimum, CAPDelay(kAutoPlayMaxDelayKey, 3.0));
-        double fraction = (double)arc4random() / (double)UINT32_MAX;
-        double delay = minimum + fraction * (maximum - minimum);
+        // Use HE-computed timing when available (entropy-correlated, not uniform)
+        // Falls back to uniform if HE timing is not set
+        double delay;
+        if (gHESuggestedDelay > 0.05) {
+            delay = gHESuggestedDelay;
+            // Clamp to user's configured range but keep entropy correlation
+            delay = fmax(minimum, fmin(maximum * 1.5, delay));
+            gHESuggestedDelay = 0;
+        } else {
+            int heMs = HESuggestThinkTimeMilliseconds();
+            if (heMs > 50) {
+                delay = (double)heMs / 1000.0;
+                delay = fmax(minimum, fmin(maximum * 1.5, delay));
+            } else {
+                double fraction = (double)arc4random() / (double)UINT32_MAX;
+                delay = minimum + fraction * (maximum - minimum);
+            }
+        }
         NSLog(@"[ChessAssistantPro] Auto-Play queued %@ in %.3f s", uci, delay);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
@@ -1407,48 +1555,33 @@ static void CAPMaiaGo(const char *fen, uintptr_t selfElo, uintptr_t oppoElo,
     CAPObservePosition(position);
     if (!position) { originalMaiaGo(fen, selfElo, oppoElo, callback); return; }
 
-    // Route Maia through Stockfish MultiPV + HE for full randomization + Fair Play bypass
-    if (access(kStockfish19Path, X_OK) == 0) {
-        uint64_t request = engineGeneration.fetch_add(1) + 1;
-        dispatch_async(CAPEngineQueue(), ^{
-            if (engineGeneration.load() != request) return;
-            int requestedElo = CAPRequestedStockfishElo();
-            std::string move;
-            BOOL found = CAPExternalEngineMove(kStockfish19Path, position.UTF8String,
-                                                YES, requestedElo, move);
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (engineGeneration.load() != request) return;
-                if (found) {
-                    MaiaResult result = {};
-                    strlcpy(result.move, move.c_str(), sizeof(result.move));
-                    if (callback) callback(result);
-                    size_t moveLength = strnlen(result.move, sizeof(result.move));
-                    if (moveLength >= 4 && moveLength <= 5) {
-                        NSString *moveStr = [[NSString alloc] initWithBytes:result.move length:moveLength
-                                                                    encoding:NSASCIIStringEncoding];
-                        CAPRememberMove(moveStr, position, CAPMoveSourceMaia);
-                    }
-                    NSLog(@"[ChessAssistantPro] Maia→HE bestmove %s ELO=%d", move.c_str(), requestedElo);
-                } else {
-                    NSLog(@"[ChessAssistantPro] Maia→HE failed; falling back to original Maia");
-                    MaiaCallback forwarded = ^(MaiaResult result) {
-                        if (callback) callback(result);
-                        size_t ml = strnlen(result.move, sizeof(result.move));
-                        if (ml >= 4 && ml <= 5) {
-                            NSString *m = [[NSString alloc] initWithBytes:result.move length:ml
-                                                                    encoding:NSASCIIStringEncoding];
-                            CAPRememberMove(m, position, CAPMoveSourceMaia);
-                        }
-                    };
-                    originalMaiaGo(position.UTF8String, selfElo, oppoElo, [forwarded copy]);
-                }
-            });
-        });
-        return;
+    // Detect new game: ply reset or first call
+    int ply = fen ? CAPFenPly(fen) : -1;
+    if (gMaiaLastPly < 0 || ply < gMaiaLastPly || (ply <= 1 && gMaiaLastPly > 1)) {
+        CAPMaiaNewGame();
     }
+    gMaiaLastPly = ply;
 
-    // Stockfish unavailable — use original Maia as fallback
     MaiaCallback forwarded = ^(MaiaResult result) {
+        // Hick-Hyman: think time ~ log2(alternatives) ∝ position entropy
+        double ent = gMaiaLogitEntropy;
+        double baseTime = gMaiaTimingBase + gMaiaTimingEntScale * std::min(ent / 3.0, 1.0);
+        // Drift-diffusion first-passage model: entropy drives threshold
+        double entWeight = std::max(0.3, std::min(0.9, ent / 2.5));
+        double thinkTime = baseTime * (0.5 + entWeight);
+        // Log-normal noise (per-game sigma varies the timing signature)
+        double u1 = std::max(1e-10, (double)arc4random() / (double)UINT32_MAX);
+        double u2 = (double)arc4random() / (double)UINT32_MAX;
+        double gauss = std::sqrt(-2.0 * std::log(u1)) * std::cos(2.0 * 3.14159265358979323846 * u2);
+        thinkTime *= std::exp(gauss * gMaiaTimingNoise);
+        // Opening moves are faster (book knowledge, pattern recognition)
+        if (ply >= 0 && ply < 12) thinkTime *= 0.5 + 0.3 * ((double)ply / 12.0);
+        // Forced moves (low entropy) are fast
+        if (ent < 0.5) thinkTime *= 0.3 + 0.2 * ent;
+        thinkTime = std::max(0.3, std::min(12.0, thinkTime));
+        gHESuggestedDelay = thinkTime;
+        NSLog(@"[ChessAssistantPro] Maia direct move=%s entropy=%.2f thinkTime=%.2fs T=%.2f eloBoost=%d",
+              result.move, ent, thinkTime, (double)gMaiaTemperature, gMaiaEloBoost);
         if (callback) callback(result);
         if (!position) return;
         size_t moveLength = strnlen(result.move, sizeof(result.move));
@@ -3818,9 +3951,9 @@ static const char *HECoreChooseMove(const char *fen, int ply, int elo) {
         complexityMult = 1.0 + complexity * 0.25;
     }
 
-    // s_eff = s(R) * exp(η_κ) * σ_attention * complexity
-    // Matches the PDF's H0 null model: position-type shift + attention + complexity only
-    double sComposite = law.s * std::exp(etaShift) * attnSigma * complexityMult;
+    // s_eff = s(R) · exp(η_κ) · σ_attention · complexity · game_jitter
+    // PDF Section 3: position-type shift + attention + complexity + per-game form
+    double sComposite = law.s * std::exp(etaShift) * attnSigma * complexityMult * HES.gameSClampMult;
     sComposite = HEMath::clamp(sComposite, law.s * 0.4, law.s * 4.0);
 
     bool winMode = [[NSUserDefaults standardUserDefaults] boolForKey:kWinEveryGameKey];

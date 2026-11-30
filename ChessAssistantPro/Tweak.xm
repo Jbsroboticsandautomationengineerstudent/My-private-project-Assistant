@@ -259,18 +259,19 @@ static id<MLFeatureProvider> CAPONNXPredict(id<MLFeatureProvider> input, NSError
                 double maxDeviation = std::sqrt(2.0 * klBudget / logitVar);
                 maxDeviation = std::min(maxDeviation, 0.20);
 
-                // Per-game base temperature deviation from 1.0
-                // gMaiaTemperature is in [0.82, 1.02] — convert to deviation
-                double baseDeviation = (double)gMaiaTemperature - 1.0;
+                // Clock-conditioned base temperature:
+                // T_base inflated by time pressure: T(t) = T_base*(1 + a*exp(-t/tau))
+                double T_base = CAPMaiaClockTemperature((double)gMaiaTemperature,
+                                                         gMaiaClockRemaining);
+                double baseDeviation = T_base - 1.0;
 
-                // Clamp to position-safe range
+                // Clamp deviation to position-safe KL range
                 double deviation = std::max(-maxDeviation, std::min(maxDeviation, baseDeviation));
 
-                // In high-entropy positions (many good moves), we can deviate more
-                // In low-entropy (forced), deviation matters less (top move dominates)
+                // High-entropy: can deviate more. Low-entropy: top move dominates anyway
                 double entFactor = std::min(1.0, ent / 2.0);
                 double T = 1.0 + deviation * (0.5 + 0.5 * entFactor);
-                T = std::max(0.80, std::min(1.05, T));
+                T = std::max(0.80, std::min(1.15, T));
 
                 // --- Step 4: Gumbel-Max sampling ---
                 // argmax(logit/T + Gumbel(0,1)) ~ Categorical(softmax(logit/T))
@@ -335,60 +336,173 @@ static uint64_t autoPlayGeneration = 0; // Main queue only.
 
 static int CAPFenPly(const char *fen);
 int HESuggestThinkTimeMilliseconds(void);
+static double CAPMaiaClockTemperature(double T_base, double clockSec);
 
 static float gMaiaTemperature = 0.92f;
 static int   gMaiaEloBoost = 100;
 static double gMaiaLogitEntropy = 1.0;
 static double gHESuggestedDelay = 0;
 
+// =========================================================================
+// Maia Bullet/Blitz Time-Control System
+// =========================================================================
+// Mathematical foundation:
+//   Weber-Fechner: perceived time ~ log(remaining), budget proportional to log(clock)
+//   Hick-Hyman: RT = a + b*log2(N), N = effective alternatives from entropy
+//   Drift-diffusion: decision as first-passage of Wiener process
+//   Clock-conditioned temperature: T(t) = T_base*(1 + alpha*exp(-t/tau))
+//   Premove model: P(premove) = sigmoid(-k*(entropy - e0)) * timepress_factor
+//   Time-pressure blunder: T_eff increases as clock approaches 0
+// =========================================================================
+
+// Clock state
+static double gMaiaInitialTime = 60.0;
+static double gMaiaClockRemaining = 60.0;
+static double gMaiaIncrement = 0.0;
+static int    gMaiaMovesPlayed = 0;
+
+// Time-pressure parameters (per-game randomized)
+static double gMaiaPremoveThresh = 0.4;
+static double gMaiaTimePressureAlpha = 0.8;
+static double gMaiaTimePressureTau = 8.0;
+static double gMaiaBudgetAggression = 1.0;
+
+// Session-level strength management
+static int    gMaiaSessionGames = 0;
+static int    gMaiaSessionWins = 0;
+static double gMaiaSessionFatigue = 0.0;
+
+static inline double CAPMaiaGauss(void) {
+    double u1 = std::max(1e-10, (double)arc4random() / (double)UINT32_MAX);
+    double u2 = (double)arc4random() / (double)UINT32_MAX;
+    return std::sqrt(-2.0 * std::log(u1)) * std::cos(2.0 * 3.14159265358979323846 * u2);
+}
+
+static inline double CAPMaiaFrand(void) {
+    return (double)arc4random() / (double)UINT32_MAX;
+}
+
+// Detect time control from user's configured auto-play delay settings
+static void CAPMaiaDetectTimeControl(void) {
+    double minDelay = [[NSUserDefaults standardUserDefaults]
+                       doubleForKey:@"ChessAssistantPro_AutoPlayMinDelay"];
+    if (minDelay <= 0) minDelay = 1.0;
+    if (minDelay < 0.5) {
+        gMaiaInitialTime = 60.0;
+        gMaiaIncrement = 0.0;
+    } else if (minDelay < 1.5) {
+        gMaiaInitialTime = 180.0;
+        gMaiaIncrement = 0.0;
+    } else {
+        gMaiaInitialTime = 600.0;
+        gMaiaIncrement = 0.0;
+    }
+}
+
+// Weber-Fechner time budget: budget = (clock / moves_left) * complexity * urgency
+static double CAPMaiaBudget(int moveNum, double clockSec, double entropy) {
+    double movesLeft = std::max(5.0, 35.0 - 0.6 * moveNum);
+    double baseBudget = clockSec / movesLeft;
+    double complexityW = 0.6 + 0.8 * std::min(entropy / 3.0, 1.0);
+    double urgency = std::max(0.3, std::log(std::max(1.0, clockSec)) / std::log(std::max(1.0, gMaiaInitialTime)));
+    return baseBudget * complexityW * urgency * gMaiaBudgetAggression;
+}
+
+// Clock-conditioned temperature (PDF Section 4.3)
+// T_eff = T_base * (1 + alpha * exp(-clock / tau))
+static double CAPMaiaClockTemperature(double T_base, double clockSec) {
+    double pressure = gMaiaTimePressureAlpha * std::exp(-clockSec / gMaiaTimePressureTau);
+    return T_base * (1.0 + pressure);
+}
+
+// Premove model for bullet: sigmoid(-k*(entropy - e0)) * time_pressure
+static double CAPMaiaPremoveTime(double entropy, double clockSec) {
+    double k = 6.0;
+    double premoveP = 1.0 / (1.0 + std::exp(k * (entropy - gMaiaPremoveThresh)));
+    double pressFactor = std::max(1.0, 2.0 - clockSec / (gMaiaInitialTime * 0.3));
+    premoveP *= std::min(1.0, pressFactor);
+    if (CAPMaiaFrand() < premoveP) {
+        return 0.10 + CAPMaiaFrand() * 0.30;
+    }
+    return -1.0;
+}
+
+// Session fatigue: temperature drifts upward over games
+static void CAPMaiaSessionUpdate(bool won) {
+    gMaiaSessionGames++;
+    if (won) gMaiaSessionWins++;
+    gMaiaSessionFatigue += 0.01 + CAPMaiaFrand() * 0.02;
+    if (gMaiaSessionGames >= 3) {
+        double winRate = (double)gMaiaSessionWins / gMaiaSessionGames;
+        if (winRate > 0.65) gMaiaSessionFatigue += 0.02 * (winRate - 0.65) / 0.35;
+    }
+    int sessionLen = 8 + (int)(CAPMaiaFrand() * 7);
+    if (gMaiaSessionGames >= sessionLen) {
+        gMaiaSessionGames = 0;
+        gMaiaSessionWins = 0;
+        gMaiaSessionFatigue = 0.0;
+    }
+    gMaiaSessionFatigue = std::min(gMaiaSessionFatigue, 0.15);
+}
+
 // Per-game Maia personality — randomized each game for unique style fingerprint
 static double gMaiaTimingBase = 0.8;       // base think time (seconds)
 static double gMaiaTimingEntScale = 1.5;   // entropy → time scaling
 static double gMaiaTimingNoise = 0.35;     // log-normal noise sigma
-static double gMaiaCaptureBias = 1.08;     // how much more likely to play captures
-static double gMaiaCheckBias = 1.06;       // how much more likely to give check
-static double gMaiaRecapBias = 1.12;       // recapture preference
 static int    gMaiaLastPly = -1;           // for new-game detection
 static uint64_t gMaiaGameSeed = 0;        // unique per-game seed
 
 static void CAPMaiaNewGame(void) {
-    // Per-game randomization: every game has a different "personality"
-    // Uses position-independent parameters that shift the distribution
-    // without adding detectable KL divergence (they modulate the HUMAN distribution)
-
     gMaiaGameSeed = ((uint64_t)arc4random() << 32) | arc4random();
+    CAPMaiaDetectTimeControl();
+    gMaiaClockRemaining = gMaiaInitialTime;
+    gMaiaMovesPlayed = 0;
 
-    // Temperature: lower = sharper (stronger but more engine-like)
-    //              higher = softer (weaker but more human-like)
-    // Range 0.82-1.02 gives variety without leaving the human-plausible zone
-    // Regan-Haworth s_eff analog: s controls the softmax spread
-    double tRand = (double)arc4random() / (double)UINT32_MAX;
-    gMaiaTemperature = (float)(0.82 + tRand * 0.20);
+    // Temperature: higher base in faster time controls (humans play worse)
+    double tBase;
+    if (gMaiaInitialTime <= 60)       tBase = 0.88 + CAPMaiaFrand() * 0.14;
+    else if (gMaiaInitialTime <= 180) tBase = 0.84 + CAPMaiaFrand() * 0.16;
+    else                              tBase = 0.82 + CAPMaiaFrand() * 0.18;
+    tBase += gMaiaSessionFatigue;
+    gMaiaTemperature = (float)std::min(1.08, tBase);
 
-    // ELO boost: tells Maia to play as a slightly stronger player
-    // Range 60-140 centered at 100, log-normal to occasionally get aggressive games
-    double eboostRand = (double)arc4random() / (double)UINT32_MAX;
-    double eboostGauss = std::sqrt(-2.0 * std::log(std::max(1e-10, eboostRand)))
-                       * std::cos(2.0 * 3.14159265358979323846 * (double)arc4random() / (double)UINT32_MAX);
-    gMaiaEloBoost = (int)(100.0 + eboostGauss * 25.0);
-    gMaiaEloBoost = std::max(60, std::min(140, gMaiaEloBoost));
+    // ELO boost: less in bullet (less time to calculate = weaker human play)
+    double eboostCenter;
+    if (gMaiaInitialTime <= 60)       eboostCenter = 70.0;
+    else if (gMaiaInitialTime <= 180) eboostCenter = 90.0;
+    else                              eboostCenter = 110.0;
+    gMaiaEloBoost = (int)(eboostCenter + CAPMaiaGauss() * 20.0);
+    gMaiaEloBoost = std::max(40, std::min(140, gMaiaEloBoost));
 
-    // Timing personality: some games are fast-and-aggressive, others slow-and-careful
-    gMaiaTimingBase = 0.5 + ((double)arc4random() / (double)UINT32_MAX) * 0.8;
-    gMaiaTimingEntScale = 1.0 + ((double)arc4random() / (double)UINT32_MAX) * 1.0;
-    gMaiaTimingNoise = 0.20 + ((double)arc4random() / (double)UINT32_MAX) * 0.30;
+    // Timing personality: scaled to time control
+    if (gMaiaInitialTime <= 60) {
+        gMaiaTimingBase     = 0.3 + CAPMaiaFrand() * 0.4;
+        gMaiaTimingEntScale = 0.5 + CAPMaiaFrand() * 0.5;
+        gMaiaTimingNoise    = 0.15 + CAPMaiaFrand() * 0.20;
+    } else if (gMaiaInitialTime <= 180) {
+        gMaiaTimingBase     = 0.5 + CAPMaiaFrand() * 0.6;
+        gMaiaTimingEntScale = 0.8 + CAPMaiaFrand() * 0.8;
+        gMaiaTimingNoise    = 0.20 + CAPMaiaFrand() * 0.25;
+    } else {
+        gMaiaTimingBase     = 0.8 + CAPMaiaFrand() * 0.8;
+        gMaiaTimingEntScale = 1.0 + CAPMaiaFrand() * 1.0;
+        gMaiaTimingNoise    = 0.25 + CAPMaiaFrand() * 0.30;
+    }
 
-    // Tactical style: how much we favor captures, checks, recaptures
-    // These multiply Maia's existing logits for these move types
-    // All within human range (1.0-1.25): captures/checks are naturally attractive
-    gMaiaCaptureBias = 1.0 + ((double)arc4random() / (double)UINT32_MAX) * 0.15;
-    gMaiaCheckBias   = 1.0 + ((double)arc4random() / (double)UINT32_MAX) * 0.12;
-    gMaiaRecapBias   = 1.0 + ((double)arc4random() / (double)UINT32_MAX) * 0.18;
-
+    // Time pressure parameters
+    gMaiaTimePressureAlpha = 0.5 + CAPMaiaFrand() * 0.7;
+    if (gMaiaInitialTime <= 60)       gMaiaTimePressureTau = 4.0 + CAPMaiaFrand() * 4.0;
+    else if (gMaiaInitialTime <= 180) gMaiaTimePressureTau = 10.0 + CAPMaiaFrand() * 10.0;
+    else                              gMaiaTimePressureTau = 30.0 + CAPMaiaFrand() * 30.0;
+    gMaiaPremoveThresh = 0.3 + CAPMaiaFrand() * 0.3;
+    gMaiaBudgetAggression = 0.7 + CAPMaiaFrand() * 0.6;
     gMaiaLastPly = -1;
 
-    NSLog(@"[ChessAssistantPro] Maia new game: T=%.3f eloBoost=%d timingBase=%.2f seed=%llu",
-          (double)gMaiaTemperature, gMaiaEloBoost, gMaiaTimingBase, gMaiaGameSeed);
+    NSLog(@"[ChessAssistantPro] Maia new game: T=%.3f boost=%d initial=%.0fs "
+          "base=%.2f alpha=%.2f tau=%.1f fatigue=%.3f session=%d/%d",
+          (double)gMaiaTemperature, gMaiaEloBoost, gMaiaInitialTime,
+          gMaiaTimingBase, gMaiaTimePressureAlpha, gMaiaTimePressureTau,
+          gMaiaSessionFatigue, gMaiaSessionWins, gMaiaSessionGames);
 }
 
 typedef NS_ENUM(NSInteger, CAPMoveSource) {
@@ -1563,25 +1677,76 @@ static void CAPMaiaGo(const char *fen, uintptr_t selfElo, uintptr_t oppoElo,
     gMaiaLastPly = ply;
 
     MaiaCallback forwarded = ^(MaiaResult result) {
-        // Hick-Hyman: think time ~ log2(alternatives) ∝ position entropy
         double ent = gMaiaLogitEntropy;
-        double baseTime = gMaiaTimingBase + gMaiaTimingEntScale * std::min(ent / 3.0, 1.0);
-        // Drift-diffusion first-passage model: entropy drives threshold
-        double entWeight = std::max(0.3, std::min(0.9, ent / 2.5));
-        double thinkTime = baseTime * (0.5 + entWeight);
-        // Log-normal noise (per-game sigma varies the timing signature)
-        double u1 = std::max(1e-10, (double)arc4random() / (double)UINT32_MAX);
-        double u2 = (double)arc4random() / (double)UINT32_MAX;
-        double gauss = std::sqrt(-2.0 * std::log(u1)) * std::cos(2.0 * 3.14159265358979323846 * u2);
-        thinkTime *= std::exp(gauss * gMaiaTimingNoise);
-        // Opening moves are faster (book knowledge, pattern recognition)
-        if (ply >= 0 && ply < 12) thinkTime *= 0.5 + 0.3 * ((double)ply / 12.0);
-        // Forced moves (low entropy) are fast
-        if (ent < 0.5) thinkTime *= 0.3 + 0.2 * ent;
-        thinkTime = std::max(0.3, std::min(12.0, thinkTime));
+        gMaiaMovesPlayed++;
+
+        // --- Step 1: Check premove (bullet/blitz fast-move model) ---
+        // Premove: near-instant for forced/obvious moves under time pressure
+        // P(premove) = sigmoid(-k*(entropy - e0)) * time_pressure_factor
+        double premove = CAPMaiaPremoveTime(ent, gMaiaClockRemaining);
+        double thinkTime;
+
+        if (premove > 0) {
+            // Premove: 0.1-0.4s (human reaction + server latency)
+            thinkTime = premove;
+        } else {
+            // --- Step 2: Weber-Fechner time budget ---
+            // budget = (clock / moves_left) * complexity * log-urgency
+            double budget = CAPMaiaBudget(gMaiaMovesPlayed, gMaiaClockRemaining, ent);
+
+            // --- Step 3: Hick-Hyman base time ---
+            // RT = a + b * log2(N_alternatives), approximated by entropy
+            double hickHyman = gMaiaTimingBase + gMaiaTimingEntScale * std::min(ent / 3.0, 1.0);
+
+            // --- Step 4: Drift-diffusion first-passage ---
+            // Higher entropy = higher decision threshold = longer think
+            double entWeight = std::max(0.3, std::min(0.9, ent / 2.5));
+            thinkTime = hickHyman * (0.5 + entWeight);
+
+            // --- Step 5: Blend with budget (don't exceed what clock allows) ---
+            // In bullet, budget dominates; in rapid, Hick-Hyman dominates
+            double budgetWeight = std::max(0.2, std::min(0.8,
+                1.0 - gMaiaClockRemaining / (gMaiaInitialTime + 1.0)));
+            thinkTime = (1.0 - budgetWeight) * thinkTime + budgetWeight * budget;
+
+            // --- Step 6: Log-normal noise (per-game sigma) ---
+            thinkTime *= std::exp(CAPMaiaGauss() * gMaiaTimingNoise);
+
+            // --- Step 7: Opening speedup (book knowledge) ---
+            if (ply >= 0 && ply < 12)
+                thinkTime *= 0.4 + 0.4 * ((double)ply / 12.0);
+
+            // --- Step 8: Time-scramble model ---
+            // Under 10s in bullet / 20s in blitz: all moves fast
+            double scrambleThresh = gMaiaInitialTime * 0.15;
+            if (gMaiaClockRemaining < scrambleThresh) {
+                double scrambleFactor = gMaiaClockRemaining / scrambleThresh;
+                thinkTime *= 0.2 + 0.6 * scrambleFactor;
+            }
+
+            // --- Step 9: Forced position (very low entropy) ---
+            if (ent < 0.3) thinkTime *= 0.2 + 0.3 * (ent / 0.3);
+
+            // --- Step 10: Clamp to time-control-appropriate range ---
+            double maxThink;
+            if (gMaiaInitialTime <= 60)       maxThink = 5.0;
+            else if (gMaiaInitialTime <= 180) maxThink = 10.0;
+            else                              maxThink = 20.0;
+            // Never spend more than 15% of remaining clock on one move
+            maxThink = std::min(maxThink, gMaiaClockRemaining * 0.15);
+            thinkTime = std::max(0.15, std::min(maxThink, thinkTime));
+        }
+
+        // --- Step 11: Update simulated clock ---
+        gMaiaClockRemaining -= thinkTime;
+        gMaiaClockRemaining += gMaiaIncrement;
+        gMaiaClockRemaining = std::max(0.5, gMaiaClockRemaining);
+
         gHESuggestedDelay = thinkTime;
-        NSLog(@"[ChessAssistantPro] Maia direct move=%s entropy=%.2f thinkTime=%.2fs T=%.2f eloBoost=%d",
-              result.move, ent, thinkTime, (double)gMaiaTemperature, gMaiaEloBoost);
+        NSLog(@"[ChessAssistantPro] Maia move=%s ent=%.2f think=%.2fs clock=%.1fs T=%.2f boost=%d %s",
+              result.move, ent, thinkTime, gMaiaClockRemaining,
+              (double)gMaiaTemperature, gMaiaEloBoost,
+              premove > 0 ? "PREMOVE" : "");
         if (callback) callback(result);
         if (!position) return;
         size_t moveLength = strnlen(result.move, sizeof(result.move));

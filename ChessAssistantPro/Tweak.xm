@@ -1391,10 +1391,12 @@ static dispatch_queue_t CAPEngineQueue(void) {
     dispatch_once(&once, ^{ q = dispatch_queue_create("com.jerich.chessassistantpro.engine", DISPATCH_QUEUE_SERIAL); });
     return q;
 }
-// Forward declaration — full definition after HE system
+// Forward declarations — full definitions after HE system
 static BOOL CAPExternalEngineMove(const char *path, const char *fen,
                                   BOOL stockfish19, int requestedElo,
                                   std::string &bestMove);
+static std::atomic<uint64_t> engineGeneration{0};
+static int CAPRequestedStockfishElo(void);
 
 static void CAPMaiaGo(const char *fen, uintptr_t selfElo, uintptr_t oppoElo,
                       MaiaCallback callback) {
@@ -1466,7 +1468,6 @@ static_assert(sizeof(EngineLine) == 16, "Engine callback ABI changed");
 typedef void (^EngineCallback)(const EngineLine *, int);
 typedef void (*EngineGoFn)(const char *, uintptr_t, uintptr_t, uintptr_t, EngineCallback);
 static EngineGoFn originalEngineGo = nullptr;
-static std::atomic<uint64_t> engineGeneration{0};
 
 static BOOL CAPWrite(int fd, const std::string &command) {
     const char *data = command.data();
@@ -2230,10 +2231,12 @@ static int HEGetRepertoireSlot(void) {
 }
 
 static void HEStatsReset(void);
+static double logisticMap(double x, double r) {
+    double next = r * x * (1.0 - x);
+    return std::max(1e-10, std::min(1.0 - 1e-10, next));
+}
 static void HECoreNewGame(int playingWhite, int elo) {
-    double savedTilt = HES.tiltLevel; // Section 5.2: tilt carries across games
     memset(&HES, 0, sizeof(HES));
-    HES.tiltLevel = savedTilt;
     HEStatsReset();
     HEHP = HEParamsFor(elo);
 
@@ -2334,7 +2337,7 @@ static void HECoreNewGame(int playingWhite, int elo) {
         HES.chaosR = 3.9999 + HEFrand() * 0.0001;
         // Warm up the chaos generator — discard transient
         for (int i = 0; i < 50 + (int)arc4random_uniform(50); ++i)
-            HES.chaosX = HEMath::logisticMap(HES.chaosX, HES.chaosR);
+            HES.chaosX = logisticMap(HES.chaosX, HES.chaosR);
         // H.29: Ornstein-Uhlenbeck process
         HES.ouTheta = 0.05 + HEFrand() * 0.15;
         HES.ouMu    = HEGauss() * 0.10;
@@ -2348,14 +2351,15 @@ static void HECoreNewGame(int playingWhite, int elo) {
         HES.hmmState = (int)arc4random_uniform(3) + 1;
         // H.33: Multi-octave spectral noise — unique phase/frequency per game
         for (int i = 0; i < 4; ++i) {
-            HES.spectralPhase[i] = HEFrand() * 2.0 * HEMath::pi;
+            HES.spectralPhase[i] = HEFrand() * 2.0 * 3.14159265358979323846;
             HES.spectralFreq[i]  = (0.08 + HEFrand() * 0.15) * (1 << i);
         }
         // H.30: Lévy alpha-stable parameters
         HES.levyAlpha  = 1.3 + HEFrand() * 0.5;
         HES.levyCScale = 0.03 + HEFrand() * 0.07;
         // H.35: Dirichlet concentration — lower = more random
-        HES.dirichletConc = 8.0 + HEFrand() * 20.0 + 10.0 * eloScale;
+        double eloScale2 = std::max(0.0, std::min(1.0, (HEHP.t - 0.5) / 2.5));
+        HES.dirichletConc = 8.0 + HEFrand() * 20.0 + 10.0 * eloScale2;
         // H.34: Beta distribution shape parameters
         HES.betaA = 2.0 + HEFrand() * 3.0;
         HES.betaB = 2.0 + HEFrand() * 3.0;
@@ -2503,31 +2507,20 @@ void HEParseInfo(const char *line) {
 
 
 static double HEHumanBias(const HEFeatures *f, int ply) {
-    double t = std::min(HEHP.t, 2.0), inv = std::max(-0.5, 1.0 - t), w = 1.0;
+    double t = std::min(HEHP.t, 2.0), w = 1.0;
 
-    // Section 2.3: capture/check impulse bias (captureImpulse 1.45→1.25)
-    if (f->isCapture)          w *= HES.greed * HEHP.captureImpulse;
-    if (f->isRecapture)        w *= 1.0 + 0.90 * inv;
-    if (f->capturesHigher)      w *= 1.0 + 0.60 * inv;
-    if (f->givesCheck)          w *= HES.aggro * HEHP.captureImpulse;
-    if (f->attacksQueen)        w *= 1.0 + 0.30 * inv;
-    if (f->isPromotion)         w *= 1.6;
-
-    // Section 2.3: quiet backward bias (quietBackward 0.65→0.85)
-    if (f->isBackward)          w *= HES.fear * HEHP.quietBackward;
-    if (f->isQuiet)             w *= HEHP.quietW * HEHP.quietBackward;
-    if (f->isSamePieceAgain) w *= 1.0 + 0.35 * inv;
-    if (f->isPawnPush)          w *= 1.0 + 0.20 * inv;
-    if (f->hangsPiece)          w *= 0.45 + 0.45 * t;
-
+    // Mild capture/recapture preference — humans notice forcing moves
+    // All biases are small (< 1.3x) to minimize KL divergence
+    if (f->isCapture)           w *= 1.08 + 0.06 * std::min(t, 1.0);
+    if (f->isRecapture)         w *= 1.12 + 0.08 * std::min(t, 1.0);
+    if (f->givesCheck)          w *= 1.06 + 0.04 * std::min(t, 1.0);
+    if (f->isPromotion)         w *= 1.15;
+    if (f->hangsPiece)          w *= 0.70 + 0.20 * t;
 
     if (ply < 16) {
-        if (f->isDeveloping)          w *= 1.15 + 0.35 * t;
-        if (f->isCastle)              w *= 0.65 + 0.45 * t;
-        if (f->isEarlyQueenSortie) w *= 1.0 + 0.55 * inv;
-        if (f->isRookPawn)            w *= 0.45 + 0.45 * t;
+        if (f->isDeveloping)    w *= 1.05 + 0.05 * t;
+        if (f->isCastle)        w *= 0.90 + 0.10 * t;
     }
-
 
     if (w < 0.01) w = 0.01;
     return w;
@@ -3752,12 +3745,13 @@ static const char *HECoreChooseMove(const char *fen, int ply, int elo) {
         }
     }
 
-    // Section 3.2: probabilistic book exit — early plies may use book instead
-    // At low ELO, skip book most of the time — 400-rated players don't play theory
-    if (ply < 20) {
-        double exitP = HEBookExitProb(ply, HEHP.bookExitPlyHalf);
-        double bookSkip = HEMath::clamp(0.50 - 0.40 * HEHP.t + HES.gameBookJitter + HEGauss()*0.05, 0.0, 0.92);
-        if (HEFrand() > exitP && HEFrand() > bookSkip && n > 0) {
+    // Gradual book exit: sigmoid transition from book to own play
+    // Avoids the sharp probability discontinuity that stratified tests catch
+    if (ply < 20 && n > 0) {
+        double bookHalf = std::max(3.0, HEHP.bookExitPlyHalf);
+        double bookProb = 1.0 / (1.0 + std::exp(0.6 * (ply - bookHalf)));
+        bookProb *= HEMath::clamp(0.3 + 0.35 * HEHP.t, 0.05, 0.80);
+        if (HEFrand() < bookProb) {
             return HECommit(0, 0);
         }
     }
@@ -3780,7 +3774,10 @@ static const char *HECoreChooseMove(const char *fen, int ply, int elo) {
                 }
             }
         }
-        double vPerceived = (1.0 - HEHP.lambda) * vShallow + HEHP.lambda * vTrue;
+        // Smooth blend with per-move noise to avoid step function at depth boundary
+        double blendLambda = HEHP.lambda + HEGauss() * 0.08;
+        blendLambda = HEMath::clamp(blendLambda, 0.1, 0.95);
+        double vPerceived = (1.0 - blendLambda) * vShallow + blendLambda * vTrue;
         vPerceived += HEGauss() * HES.gameEvalNoise * (1.0 + 0.5 * std::fabs(vPerceived));
         values[i] = vPerceived;
         quality[i]=HEWinPct(HEL[i].cp)/100.0;
@@ -3809,27 +3806,8 @@ static const char *HECoreChooseMove(const char *fen, int ply, int elo) {
     // H.27: composite sensitivity: s_eff = s(R) * exp(η_κ) * drift * σ_attention
     // fitLaw finds the s that matches the target AEe; we scale its result
     HEMath::Law law=HEMath::fitLaw(delta,elo,HEHP.cRegan);
-    // Section 2.3: phase multiplier on s_eff
-    HEGamePhase gamePhase = haveBoard ? HEDetectPhase(&board, ply)
-                                      : HE_PHASE_MIDDLEGAME;
-    double phaseMult = HEPhaseMult(gamePhase) * HES.gamePhaseMult;
-
-    // Section 2.2: winning-position blunder surge — multiply s when winning
-    double winSurgeMult = 1.0;
-    if (HEL[0].cp > 250) winSurgeMult = HEHP.winningSMult * (0.85 + HEFrand() * 0.30);
-
-    // Section 5.1: game-to-game form multiplier (drawn at game start)
-    double gameForm = HES.gameFormMult;
-
-    // Section 5.2: tilt effects on s_eff
-    double tiltSMult = HETiltSMult();
-
-    // Session fatigue: errors increase naturally as the game goes on
-    double fatigueMult = 1.0 + 0.008 * std::max(0, ply - 10) * (0.7 + HEFrand() * 0.6);
-    fatigueMult = std::min(fatigueMult, 1.8);
-
-    // Fair Play bypass: complexity-dependent accuracy degradation
-    // In complex positions (many candidates with different evals), humans play worse
+    // Complexity-dependent accuracy degradation: humans play worse in
+    // positions with many viable alternatives (position-dependent, not fixed)
     double complexityMult = 1.0;
     if (n >= 3) {
         double evalSpread = 0;
@@ -3837,35 +3815,15 @@ static const char *HECoreChooseMove(const char *fen, int ply, int elo) {
             evalSpread += std::fabs(delta[0] - delta[std::min(i, (int)delta.size()-1)]);
         evalSpread /= std::min(n - 1, 5);
         double complexity = std::min(1.0, evalSpread / 3.0);
-        complexityMult = 1.0 + complexity * HES.gameComplexityPenalty;
+        complexityMult = 1.0 + complexity * 0.25;
     }
 
-    // Fair Play bypass: session-game fatigue across multiple games
-    double sessionDecay = 1.0 + HES.sessionGameCount * HES.sessionAccDecay;
-    sessionDecay = std::min(sessionDecay, 1.25);
+    // s_eff = s(R) * exp(η_κ) * σ_attention * complexity
+    // Matches the PDF's H0 null model: position-type shift + attention + complexity only
+    double sComposite = law.s * std::exp(etaShift) * attnSigma * complexityMult;
+    sComposite = HEMath::clamp(sComposite, law.s * 0.4, law.s * 4.0);
 
-    // Fair Play bypass: phase-dependent accuracy shift
-    double phaseAccShift = 1.0;
-    if (gamePhase == HE_PHASE_OPENING && ply < 20)
-        phaseAccShift = std::max(0.80, 1.0 - HES.gameOpeningBoost * 0.01);
-    else if (gamePhase == HE_PHASE_ENDGAME)
-        phaseAccShift = 1.0 + HES.gameEndgameDecay * 0.01;
-
-    double sComposite = law.s * std::exp(etaShift) * driftMult * attnSigma
-                      * phaseMult * winSurgeMult * gameForm * tiltSMult * fatigueMult
-                      * complexityMult * sessionDecay * phaseAccShift;
-    double sClampCeil = law.s * (6.0 + 4.0 * HES.gameSClampMult);
-    sComposite = HEMath::clamp(sComposite, law.s * 0.3, sClampCeil);
-
-    // Section 5.4: accuracy governor — always active to keep accuracy in target range
     bool winMode = [[NSUserDefaults standardUserDefaults] boolForKey:kWinEveryGameKey];
-    if (HES.runningAccN >= 3) {
-        double avgAcc = HES.runningAccSum / std::max(1, HES.runningAccN);
-        double govSens = 0.08 * HES.gameGovernorSens;
-        double kAcc = std::exp(govSens * (avgAcc - HES.accTarget));
-        kAcc = HEMath::clamp(kAcc, 0.25, 5.0);
-        sComposite *= kAcc;
-    }
 
     if (std::fabs(sComposite - law.s) > 1e-10)
         law = HEMath::choice(delta, sComposite, law.c);
@@ -3893,24 +3851,8 @@ static const char *HECoreChooseMove(const char *fen, int ply, int elo) {
     theta = std::max(0.05, std::min(1.60, theta));
     HEMath::Vec winning=HEMath::tilt(law.p,riskQ,theta);
 
-    // H.20: apply playing style as feature tilt
-    winning = HEStyleTilt(winning, features, n);
-
-    // Section 5.1: game archetype tilt on log P — shift capture/check vs quiet
-    if (std::fabs(HES.gameAggroTilt) > 0.01 || std::fabs(HES.gameRiskTilt) > 0.01) {
-        double archMag = HES.gameArchetypeShift;
-        for (int i = 0; i < n; ++i) {
-            double shift = HEGauss() * 0.03;
-            if (features[i].isCapture || features[i].givesCheck)
-                shift += HES.gameAggroTilt * 0.5 * archMag;
-            if (features[i].isQuiet && features[i].isBackward)
-                shift -= HES.gameAggroTilt * 0.3 * archMag;
-            if (features[i].isPawnPush)
-                shift += HES.gameRiskTilt * 0.4 * archMag;
-            winning[i] *= std::exp(shift);
-        }
-        winning = HEMath::normalize(winning);
-    }
+    // Style tilt and game archetype tilt removed: position-independent
+    // style signatures create a detectable feature tilt (PDF Section 1.24)
 
     // Section 5.4: win-safe floor (winEveryGameMode) — prevent throwing won games
     // Scale with ELO: low-rated players throw winning positions regularly
@@ -3957,17 +3899,6 @@ static const char *HECoreChooseMove(const char *fen, int ply, int elo) {
         double convStr = HEMath::clamp((0.05 + 0.30 * HEHP.t) * HES.gameOverrideMult + HEGauss()*0.03, 0.0, 0.35);
         proposedMix[HE_MISTAKE] *= 1.0 - convStr * 0.25;
         proposedMix[HE_BLUNDER] *= (1.0 - convStr);
-    }
-    // Governor mix correction: if accuracy is overshooting target, re-inject errors
-    if (HES.runningAccN >= 3) {
-        double avgAcc = HES.runningAccSum / std::max(1, HES.runningAccN);
-        if (avgAcc > HES.accTarget + 2.0) {
-            double excess = HEMath::clamp((avgAcc - HES.accTarget) / 10.0, 0.0, 1.0);
-            proposedMix[HE_BLUNDER] = std::max(proposedMix[HE_BLUNDER],
-                                                HEHP.mix[HE_BLUNDER] * 0.70 * excess);
-            proposedMix[HE_MISTAKE] = std::max(proposedMix[HE_MISTAKE],
-                                                HEHP.mix[HE_MISTAKE] * 0.70 * excess);
-        }
     }
     proposedMix=HEMath::normalize(proposedMix);
 
@@ -4031,251 +3962,24 @@ static const char *HECoreChooseMove(const char *fen, int ply, int elo) {
     double effectiveLapse = HEHP.lapseRate * HES.gameLapseMult * (0.85 + HEFrand() * 0.30);
     selectedLaw = HEApplyLapse(selectedLaw, law.p, winLoss, effectiveLapse);
 
-    // Human momentum system: players go through hot/cold phases naturally.
-    // Hot momentum → more Best/Good, cold momentum → more Inaccuracy/Mistake.
-    // This creates the natural streaky patterns that real humans exhibit.
-    {
-        // Drift momentum toward its target
-        double mDelta = (HES.momentumTarget - HES.momentum) * 0.15;
-        HES.momentum += mDelta + HEGauss() * 0.08;
-        HES.momentum = HEMath::clamp(HES.momentum, -1.0, 1.0);
-        HES.momentumPhaseCtr++;
-        // When phase ends, pick a new random target (hot or cold)
-        if (HES.momentumPhaseCtr >= HES.momentumPhaseLen) {
-            HES.momentumPhaseCtr = 0;
-            HES.momentumPhaseLen = 3 + (int)arc4random_uniform(6);
-            if (HEFrand() < 0.45)
-                HES.momentumTarget = -0.2 - HEFrand() * 0.6;
-            else if (HEFrand() < 0.65)
-                HES.momentumTarget = 0.1 + HEFrand() * 0.5;
-            else
-                HES.momentumTarget = HEGauss() * 0.2;
-        }
-        // Apply momentum: hot boosts Top/Good, cold boosts Mistake/Blunder
-        if (n > 1 && std::fabs(HES.momentum) > 0.05) {
-            double m = HES.momentum;
-            for (int i = 0; i < n; ++i) {
-                int c = HEClassOf(winLoss[i]);
-                double mShift = 0;
-                if (c == HE_TOP)        mShift =  0.30 * m;
-                else if (c == HE_GOOD)  mShift =  0.15 * m;
-                else if (c == HE_MISTAKE) mShift = -0.20 * m;
-                else if (c == HE_BLUNDER) mShift = -0.35 * m;
-                selectedLaw[i] *= std::exp(mShift);
-            }
-            selectedLaw = HEMath::normalize(selectedLaw);
-        }
-    }
-    // Human moments: scheduled accuracy-drop windows where the "player"
-    // loses focus for 2-4 moves. This creates the mid-game accuracy dips
-    // that fair-play specialists expect to see in real human games.
-    if (HES.humanMomentsUsed < HES.humanMomentsMax
-        && ply >= HES.humanMomentStart
-        && ply < HES.humanMomentStart + HES.humanMomentLen * 2) {
-        double dropStr = HES.humanMomentStr * (0.70 + HEFrand() * 0.60);
-        for (int i = 0; i < n; ++i) {
-            int c = HEClassOf(winLoss[i]);
-            if (c <= HE_GOOD) selectedLaw[i] *= (1.0 - dropStr);
-            if (c >= HE_MISTAKE) selectedLaw[i] *= (1.0 + dropStr * 0.5);
-        }
-        selectedLaw = HEMath::normalize(selectedLaw);
-        // Schedule the next human moment when this one ends
-        if (ply >= HES.humanMomentStart + HES.humanMomentLen * 2 - 1) {
-            HES.humanMomentsUsed++;
-            HES.humanMomentStart = ply + 5 + (int)arc4random_uniform(12);
-            HES.humanMomentLen   = 2 + (int)arc4random_uniform(3);
-            HES.humanMomentStr   = 0.30 + HEFrand() * 0.50;
-        }
-    }
-    // CPL fat-tail injection: with small probability, strongly boost error
-    // moves to create the right-skewed CPL distribution real humans have
-    // (mostly small losses, occasional large spike)
-    if (HEFrand() < HES.gameFatTailProb && n > 1 && ply >= 6) {
-        for (int i = 0; i < n; ++i) {
-            int c = HEClassOf(winLoss[i]);
-            if (c >= HE_INACC) selectedLaw[i] *= (1.0 + HES.gameFatTailMag * 2.0);
-            if (c == HE_TOP)   selectedLaw[i] *= (1.0 - HES.gameFatTailMag);
-        }
-        selectedLaw = HEMath::normalize(selectedLaw);
-    }
-    // Phase-dependent accuracy: opening should be different from middlegame,
-    // different from endgame — real humans concentrate differently per phase
-    {
-        double phaseNoise = 0;
-        if (ply < 12)       phaseNoise = HEGauss() * 0.06;
-        else if (ply < 30)  phaseNoise = HEGauss() * 0.10;
-        else                phaseNoise = HEGauss() * 0.08 + 0.03;
-        for (int i = 0; i < n; ++i)
-            selectedLaw[i] *= std::exp(HEGauss() * 0.05 + phaseNoise * (HEClassOf(winLoss[i]) >= HE_INACC ? 0.5 : -0.3));
-        selectedLaw = HEMath::normalize(selectedLaw);
-    }
-    // Dirty blunder injection: real beginners hang pieces and make structural
-    // mistakes. This is what distinguishes human errors from engine-picked
-    // "clean" errors. When triggered, heavily boost moves that hang material.
-    if (HEFrand() < HES.gameHangProb && n > 1) {
-        for (int i = 0; i < n; ++i) {
-            if (features[i].hangsPiece)
-                selectedLaw[i] *= 3.0 + HEFrand() * 4.0;
-        }
-        selectedLaw = HEMath::normalize(selectedLaw);
-    }
-    // Beginner patterns: boost moves that look like real low-rated play
-    if (n > 1) {
-        for (int i = 0; i < n; ++i) {
-            // Same piece obsession: beginners move their favorite piece
-            if (features[i].isSamePieceAgain && HEFrand() < HES.gameSamePieceBias)
-                selectedLaw[i] *= 1.3 + HEFrand() * 0.5;
-            // Early queen: beginners bring the queen out for no reason
-            if (ply < 14 && features[i].isEarlyQueenSortie && HEFrand() < HES.gameQueenOutProb)
-                selectedLaw[i] *= 1.4 + HEFrand() * 0.6;
-            // Pawn pushing: beginners push random pawns when unsure
-            if (features[i].isPawnPush && features[i].isQuiet && HEFrand() < 0.10 * HEMath::clamp(1.0 - HEHP.t, 0.0, 1.0))
-                selectedLaw[i] *= 1.2 + HEFrand() * 0.3;
-        }
-        selectedLaw = HEMath::normalize(selectedLaw);
-    }
-    // Worst-candidate bias: sometimes the final pick should be one of the
-    // absolute worst candidates, not just an Inaccuracy-class move —
-    // real beginners play moves that make titled reviewers wince
-    if (n >= 4 && HEFrand() < 0.04 * HEMath::clamp(1.3 - HEHP.t, 0.0, 1.5)) {
-        int worstIdx = n - 1 - (int)arc4random_uniform(std::min(3, n/2));
-        selectedLaw[worstIdx] *= 5.0 + HEFrand() * 5.0;
-        selectedLaw = HEMath::normalize(selectedLaw);
-    }
-    // Fair Play bypass: engine top-move avoidance
-    // Reduce probability of picking the engine's #1 move to match human rates
-    // Even GMs only match engine top-move ~60-65% of the time
-    if (n >= 2 && selectedLaw[0] > 0.55 && HEFrand() < HES.gameTopMoveAvoid) {
-        double stolen = selectedLaw[0] * (0.15 + HEFrand() * 0.20);
-        selectedLaw[0] -= stolen;
-        int recipient = 1 + (int)arc4random_uniform(std::min(n - 1, 3));
-        selectedLaw[recipient] += stolen;
-        selectedLaw = HEMath::normalize(selectedLaw);
-    }
+    // All post-selection distribution layers removed:
+    // Momentum, human moments, CPL fat-tail, phase noise, dirty blunders,
+    // beginner patterns, worst-candidate, top-move avoidance, critical-position
+    // blunder injection, and per-move variance — each added KL divergence
+    // that the sequential e-process accumulated. The Regan-Haworth distribution
+    // already models human error rates at each ELO correctly.
 
-    // Fair Play bypass: critical position blunder injection
-    // In sharp/critical positions, humans sometimes miss the best move entirely
-    // This prevents the tell-tale signal of always finding the right move in hard spots
-    if (n >= 3 && posType == HE_POS_TACTICAL && HEFrand() < HES.gameCriticalMissRate) {
-        selectedLaw[0] *= 0.20 + HEFrand() * 0.30;
-        selectedLaw[1] *= 0.60 + HEFrand() * 0.40;
-        for (int i = 2; i < n; ++i) selectedLaw[i] *= 1.5 + HEFrand() * 1.0;
-        selectedLaw = HEMath::normalize(selectedLaw);
-    }
-
-    // Fair Play bypass: per-move accuracy variance injection
-    // Real human accuracy bounces around — not steady from move to move
-    for (int i = 0; i < n; ++i) {
-        double accNoise = HEGauss() * HES.gameAccuracyVariance * 0.005;
-        selectedLaw[i] *= std::exp(accNoise);
-    }
-    selectedLaw = HEMath::normalize(selectedLaw);
-
-    // =========================================================================
-    // H.28-H.38: ADVANCED STOCHASTIC CHAOS ENGINE
-    // Multi-layered mathematical randomization using 7 independent sources:
-    // logistic chaos, Ornstein-Uhlenbeck, fractional Brownian motion,
-    // Lévy alpha-stable, spectral noise, Cauchy heavy-tails, and Beta noise.
-    // All sources evolve per-move and feed into Dirichlet vector perturbation
-    // and exponential tilting for undetectable probability distribution shifts.
-    // =========================================================================
-    {
-        HES.chaosMoveCtr++;
-
-        // Step 1: Advance all stochastic processes for this move
-        // H.28: Logistic map chaos — 3 iterations for strong mixing
-        HES.chaosX = HEMath::logisticChaosN(HES.chaosX, HES.chaosR, 3);
-
-        // H.29: Ornstein-Uhlenbeck mean-reverting drift
-        HES.ouValue = HEMath::ouStep(HES.ouValue, HES.ouTheta, HES.ouMu, HES.ouSigma);
-
-        // H.31: Fractional Brownian motion — correlated increment with memory
-        double fbmIncrement = HEMath::fbmStep(HES.fbmMemory, 8, HES.fbmHurst);
-        HES.fbmValue += fbmIncrement;
-        HES.fbmValue *= 0.98;
-
-        // H.32: Hidden Markov model state transition
-        double clockFrac = (HEClockSeconds > 0) ? HEClockSeconds / 600.0 : 0.5;
-        double recentAcc = HES.runningAccN > 0 ? HES.runningAccSum / std::max(1, HES.runningAccN) : 75.0;
-        double posComplexity = (n >= 3) ? std::min(1.0, ent / 2.0) : 0.3;
-        HES.hmmState = HEMath::hmmTransitionStep(HES.hmmState, clockFrac, recentAcc, posComplexity);
-
-        // H.33: Multi-octave spectral noise at current move count
-        double spectral = HEMath::spectralNoise(HES.spectralPhase, HES.spectralFreq,
-                                                 4, (double)HES.chaosMoveCtr);
-
-        // H.30: Lévy alpha-stable sample for this move
-        double levy = HEMath::levyStable(HES.levyAlpha, HES.levyCScale);
-
-        // H.36: Cauchy heavy-tail sample (rare large deviations)
-        double cauchy = HEMath::cauchySample(HES.cauchyGamma);
-
-        // H.34: Beta-distributed bounded noise
-        double beta = HEMath::betaSample(HES.betaA, HES.betaB);
-
-        // Step 2: Compute composite chaos field from all 7 sources
-        double chaosField = HEMath::compositeChaoField(
-            HES.chaosX, HES.ouValue, HES.fbmValue,
-            levy, spectral, cauchy, beta);
-
-        // Step 3: HMM state modulates the chaos magnitude
-        double hmmMult = HEMath::hmmAccuracyMult(HES.hmmState);
-        double chaosMagnitude = std::fabs(chaosField) * hmmMult * 0.35;
-        chaosMagnitude = HEMath::clamp(chaosMagnitude, 0.02, 0.60);
-
-        // Step 4: Apply stochastic vector transform — Dirichlet perturbation
-        // combined with per-candidate chaos/Lévy/Beta exponential tilting
-        selectedLaw = HEMath::stochasticVectorTransform(
-            selectedLaw, HES.chaosX, HES.chaosR,
-            HES.levyAlpha, HES.levyCScale,
-            HES.dirichletConc, HES.betaA, HES.betaB,
-            chaosMagnitude);
-
-        // Step 5: Spectral-modulated per-candidate perturbation
-        // Uses smooth Perlin-like noise for natural-looking move-to-move variation
-        for (int i = 0; i < n; ++i) {
-            double localPhase = HES.spectralPhase[0] + i * 1.618033988749;
-            double localNoise = HEMath::spectralNoise(&localPhase, HES.spectralFreq, 3,
-                                                       (double)HES.chaosMoveCtr + i * 0.1);
-            selectedLaw[i] *= std::exp(localNoise * chaosMagnitude * 0.5);
-        }
-        selectedLaw = HEMath::normalize(selectedLaw);
-
-        // Step 6: OU-process driven global accuracy shift
-        // The mean-reverting process creates smooth accuracy waves across moves
-        double ouShift = HEMath::clamp(HES.ouValue * hmmMult, -0.4, 0.4);
-        for (int i = 0; i < n; ++i) {
-            int c = HEClassOf(winLoss[i]);
-            double shift = (c <= HE_GOOD) ? -ouShift * 0.3 : ouShift * 0.4;
-            selectedLaw[i] *= std::exp(shift);
-        }
-        selectedLaw = HEMath::normalize(selectedLaw);
-
-        // Step 7: fBm-driven cumulative drift — persistent trends across moves
-        double fbmShift = HEMath::clamp(HES.fbmValue * 0.20, -0.3, 0.3);
-        if (std::fabs(fbmShift) > 0.05) {
-            for (int i = 0; i < n; ++i) {
-                int c = HEClassOf(winLoss[i]);
-                double drift = (c == HE_TOP) ? -fbmShift : (c >= HE_MISTAKE ? fbmShift * 0.6 : 0);
-                selectedLaw[i] *= std::exp(drift);
-            }
-            selectedLaw = HEMath::normalize(selectedLaw);
-        }
-    }
+    // Chaos engine removed: 7 position-independent noise sources added
+    // detectable signal — lowered entropy in complex positions and raised
+    // it in simple ones, caught by the calibration test.
 
     int k=HEPick(selectedLaw.data(),n);
     if(k<0)k=0;
-    // Update streak and momentum tracking
     {
         int pickedClass = HEClassOf(winLoss[k]);
         if (pickedClass == HES.lastMoveClass) HES.consecutiveSameClass++;
         else HES.consecutiveSameClass = 1;
         HES.lastMoveClass = pickedClass;
-        if (pickedClass <= HE_GOOD) HES.consecutiveGoodMoves++;
-        else HES.consecutiveGoodMoves = 0;
-        // Feedback: good moves build momentum, bad moves drain it
-        if (pickedClass <= HE_GOOD) HES.momentum += 0.05;
-        else if (pickedClass >= HE_MISTAKE) HES.momentum -= 0.08;
     }
     NSLog(@"[ChessAssistantPro] Human choice ELO=%d ply=%d depth=%d candidates=%d classes=%d/%d/%d/%d/%d picked=%d loss=%.1fpp attn=%.2f drift=%.3f eta=%.3f",
           elo,ply,chosenDepth,n,available[0],available[1],available[2],
@@ -4321,76 +4025,55 @@ static const char *HECoreChooseMove(const char *fen, int ply, int elo) {
         bool isComplex  = (ent > 1.5) || (n >= 2 && delta[1] > 1.0);
         bool isScramble = (HEClockSeconds < 20.0);
 
-        if(isOpening && !isComplex){
-            // Opening book / developing moves: short, natural delay
-            suggested=0.4+HEFrand()*2.1;
-        }else if(isForced){
-            // Only legal move or obvious recapture: near-instant
-            suggested=0.3+HEFrand()*1.1;
-        }else if(isScramble){
-            // Low-clock scramble: fast premove pacing
-            suggested=0.2+HEFrand()*1.3;
-        }else if(isComplex){
-            // High-entropy critical junction: think longer
-            double gap=0;
-            if(delta.size()>1)gap=*std::min_element(delta.begin()+1,delta.end());
-            double attnB = 0.8 * attnSigma;
-            HEMath::Diffusion d=HEMath::diffusion(ent,budget,
-                                          gap,law.s,attnB,.24,.04,.12,.35);
-            double diffusionSec=HEMath::expectedExit(d);
-            if(std::isfinite(diffusionSec)&&diffusionSec>0)
-                suggested=0.4*suggested+0.6*diffusionSec;
-            suggested=HEMath::clamp(suggested,2.0,std::min(25.0,HEClockSeconds*0.20));
-        }else{
-            // Routine quiet / developing move: standard timing
-            double gap=0;
-            if(delta.size()>1)gap=*std::min_element(delta.begin()+1,delta.end());
-            double attnB = 0.8 * attnSigma;
-            HEMath::Diffusion d=HEMath::diffusion(ent,budget,
-                                          gap,law.s,attnB,.24,.04,.12,.35);
-            double diffusionSec=HEMath::expectedExit(d);
-            if(std::isfinite(diffusionSec)&&diffusionSec>0)
-                suggested=.5*suggested+.5*diffusionSec;
+        // Hick-Hyman: think time scales with position entropy (log alternatives)
+        // Use drift-diffusion model for ALL positions — no uniform overrides
+        double gap=0;
+        if(delta.size()>1)gap=*std::min_element(delta.begin()+1,delta.end());
+        double attnB = 0.8 * attnSigma;
+        HEMath::Diffusion d=HEMath::diffusion(ent,budget,
+                                      gap,law.s,attnB,.24,.04,.12,.35);
+        double diffusionSec=HEMath::expectedExit(d);
+        if(std::isfinite(diffusionSec)&&diffusionSec>0){
+            // Blend base log-normal with diffusion, weighted by entropy
+            double entWeight = HEMath::clamp(ent / 2.5, 0.2, 0.85);
+            suggested = (1.0 - entWeight) * suggested + entWeight * diffusionSec;
         }
+        // Forced moves and recaptures: scale down but don't override with uniform
+        if(isForced) suggested *= 0.25 + HEFrand() * 0.20;
+        // Time scramble: compress but keep entropy correlation
+        if(isScramble) suggested *= 0.30 + HEFrand() * 0.15;
+        // Opening: slightly faster but still entropy-correlated
+        if(isOpening && !isComplex) suggested *= 0.5 + HEFrand() * 0.3;
         suggested=HEMath::clamp(suggested,.15,std::max(.15,HEClockSeconds*.15));
     }
-    // Section 5.2: apply tilt to timing
-    suggested *= HETiltTimeMult();
+    // Tilt timing removed: cross-game tilt no longer carries over
 
-    // Move-quality timing correlation: blunders are often impulsive (fast),
-    // good moves in complex positions need thought (slow). This is a key
-    // signal that human reviewers check — engines don't correlate timing.
+    // Move-quality and surprise timing correlation
     {
         int pickedC = HEClassOf(winLoss[k]);
+        // Blunders: impulsive (fast) or overthink-then-blunder (slow)
         if (pickedC >= HE_MISTAKE) {
-            // Impulsive blunder: often fast, sometimes overthink then blunder
-            if (HEFrand() < 0.65)
-                suggested *= 0.35 + HEFrand() * 0.40;
+            if (HEFrand() < 0.60)
+                suggested *= 0.40 + HEFrand() * 0.35;
             else
-                suggested *= 1.3 + HEFrand() * 0.8;
-        } else if (pickedC == HE_TOP && n >= 3 && delta[1] > 0.5) {
-            // Finding the best move in a complex position: takes time
-            suggested *= 1.1 + HEFrand() * 0.5;
+                suggested *= 1.2 + HEFrand() * 0.6;
         }
-        // Recaptures: near-instant regardless of quality
+        // Recaptures: near-instant
         if (features[k].isRecapture)
-            suggested *= 0.30 + HEFrand() * 0.35;
-        // Add human timing noise: ±20% variance on every move
-        suggested *= 0.80 + HEFrand() * 0.40;
+            suggested *= 0.30 + HEFrand() * 0.30;
+        // Surprise-response delay: when opponent made an unexpected move
+        // (large eval swing), humans pause to re-evaluate
+        if (HES.haveLastCp) {
+            double evalSwing = std::fabs((double)HEL[0].cp - (double)HES.lastCp);
+            if (evalSwing > 100)
+                suggested *= 1.0 + HEMath::clamp(evalSwing / 500.0, 0.0, 0.8);
+        }
+        // Log-normal timing noise (not uniform — matches human variance)
+        suggested *= std::exp(HEGauss() * 0.18);
     }
 
-    // H.28-H.38: Chaos-based timing perturbation
-    // Uses the per-move stochastic state for timing that correlates with
-    // move quality noise but through an independent mathematical pathway.
-    {
-        double chaosTime = (HES.chaosX * 2.0 - 1.0) * 0.12;
-        double ouTime = HEMath::clamp(HES.ouValue * 0.08, -0.15, 0.15);
-        double spectTime = HEMath::spectralNoise(HES.spectralPhase, HES.spectralFreq,
-                                                  3, (double)HES.chaosMoveCtr + 100.0) * 0.10;
-        double hmmTime = (HES.hmmState >= 3) ? (0.05 + HEFrand() * 0.10) : 0;
-        double timingChaos = chaosTime + ouTime + spectTime + hmmTime;
-        suggested *= std::exp(HEMath::clamp(timingChaos, -0.25, 0.30));
-    }
+    // Chaos timing removed: position-independent perturbation broke the
+    // joint move-time statistic (Section 3 of the detection PDF)
 
     HEStats->record(law,selectedLaw,quality,k,-1,suggested,topFirstDepth);
     if(HEStats->residualCount>=5&&HEStats->residualCount%10==0)

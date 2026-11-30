@@ -154,6 +154,17 @@ static BOOL CAPInput(id<MLFeatureProvider> provider, NSString *name,
     return YES;
 }
 
+// Maia state (declared here so CAPONNXPredict/CAPModifiedPredict can reference them;
+// per-game values are reset in CAPMaiaNewGame below)
+static float  gMaiaTemperature = 0.92f;
+static int    gMaiaEloBoost = 100;
+static double gMaiaLogitEntropy = 1.0;
+static double gHESuggestedDelay = 0;
+static double gMaiaClockRemaining = 60.0;
+static double gMaiaTimePressureAlpha = 0.8;
+static double gMaiaTimePressureTau = 8.0;
+static double CAPMaiaClockTemperature(double T_base, double clockSec);
+
 static id<MLFeatureProvider> CAPONNXPredict(id<MLFeatureProvider> input, NSError **error) {
     OrtSession *session = CAPMaiaSession();
     if (!session) {
@@ -336,12 +347,6 @@ static uint64_t autoPlayGeneration = 0; // Main queue only.
 
 static int CAPFenPly(const char *fen);
 int HESuggestThinkTimeMilliseconds(void);
-static double CAPMaiaClockTemperature(double T_base, double clockSec);
-
-static float gMaiaTemperature = 0.92f;
-static int   gMaiaEloBoost = 100;
-static double gMaiaLogitEntropy = 1.0;
-static double gHESuggestedDelay = 0;
 
 // =========================================================================
 // Maia Bullet/Blitz Time-Control System
@@ -357,14 +362,11 @@ static double gHESuggestedDelay = 0;
 
 // Clock state
 static double gMaiaInitialTime = 60.0;
-static double gMaiaClockRemaining = 60.0;
 static double gMaiaIncrement = 0.0;
 static int    gMaiaMovesPlayed = 0;
 
 // Time-pressure parameters (per-game randomized)
 static double gMaiaPremoveThresh = 0.4;
-static double gMaiaTimePressureAlpha = 0.8;
-static double gMaiaTimePressureTau = 8.0;
 static double gMaiaBudgetAggression = 1.0;
 
 // Session-level strength management

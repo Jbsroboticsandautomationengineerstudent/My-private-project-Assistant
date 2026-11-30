@@ -1674,6 +1674,7 @@ static void CAPMaiaGo(const char *fen, uintptr_t selfElo, uintptr_t oppoElo,
     // Detect new game: ply reset or first call
     int ply = fen ? CAPFenPly(fen) : -1;
     if (gMaiaLastPly < 0 || ply < gMaiaLastPly || (ply <= 1 && gMaiaLastPly > 1)) {
+        if (gMaiaLastPly >= 0) CAPMaiaSessionUpdate(false);
         CAPMaiaNewGame();
     }
     gMaiaLastPly = ply;

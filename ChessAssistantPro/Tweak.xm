@@ -5271,6 +5271,22 @@ static void CAPInstallDumpGesture(id panel) {
 }
 %end
 
+%hook UIViewController
+- (void)presentViewController:(UIViewController *)viewControllerToPresent
+                     animated:(BOOL)flag
+                   completion:(void (^)(void))completion {
+    if ([viewControllerToPresent isKindOfClass:[UIAlertController class]]) {
+        UIAlertController *alert = (UIAlertController *)viewControllerToPresent;
+        NSString *msg = alert.message;
+        if (msg && [msg containsString:@"epicccccc"]) {
+            [alert setValue:@"Chess Assistant" forKey:@"title"];
+            [alert setValue:@"Made by JerichBrylle :)" forKey:@"message"];
+        }
+    }
+    %orig;
+}
+%end
+
 // Only recolor shapes whose setter is called by the injected original
 // Chess.dylib. This keeps system, board, and bottom-sheet shape layers intact.
 typedef void (*CAPColorIMP)(CAShapeLayer *, SEL, CGColorRef);

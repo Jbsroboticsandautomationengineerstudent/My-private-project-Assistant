@@ -4917,6 +4917,195 @@ static JB18EloParams JB18InterpolateElo(int elo) {
     return p;
 }
 
+// ---- JB-18 Master Instinct (D-49) ----
+// Conditional-logit model: 2x22 weights trained on 186,050 master moves
+// Predicts master move 23% middlegame / 28% endgame (random baseline: 3-5%)
+
+static const int JB18_PVAL[] = {0, 1, 3, 3, 5, 9, 0};
+
+struct JB18Board {
+    int sq[64];
+    int turn;
+    int epSq;
+    int kSq[2]; // [0]=black king [1]=white king
+};
+
+static void JB18ParseBoard(const char *fen, JB18Board &b) {
+    memset(&b, 0, sizeof(b));
+    b.epSq = -1; b.kSq[0] = b.kSq[1] = -1;
+    int rank = 7, file = 0;
+    const char *p = fen;
+    while (*p && *p != ' ') {
+        if (*p == '/') { rank--; file = 0; }
+        else if (*p >= '1' && *p <= '8') file += (*p - '0');
+        else {
+            int s = rank * 8 + file, pc = 0;
+            switch (tolower(*p)) {
+                case 'p': pc=1; break; case 'n': pc=2; break; case 'b': pc=3; break;
+                case 'r': pc=4; break; case 'q': pc=5; break; case 'k': pc=6; break;
+                default: break;
+            }
+            if (pc) {
+                b.sq[s] = isupper(*p) ? pc : -pc;
+                if (pc == 6) b.kSq[isupper(*p) ? 1 : 0] = s;
+            }
+            file++;
+        }
+        p++;
+    }
+    if (*p == ' ') p++;
+    b.turn = (*p == 'b') ? -1 : 1;
+    while (*p && *p != ' ') p++;
+    if (*p == ' ') p++;
+    while (*p && *p != ' ') p++;
+    if (*p == ' ') p++;
+    if (*p && *p != '-' && *p != ' ' && p[1]) {
+        int ef = p[0] - 'a', er = p[1] - '1';
+        if (ef >= 0 && ef < 8 && er >= 0 && er < 8) b.epSq = er * 8 + ef;
+    }
+}
+
+static bool JB18PieceAttacks(const JB18Board &b, int from, int pt, int side, int to) {
+    int df = (to & 7) - (from & 7), dr = (to >> 3) - (from >> 3);
+    switch (pt) {
+    case 1: return dr == side && (df == 1 || df == -1);
+    case 2: return (abs(df)==1 && abs(dr)==2) || (abs(df)==2 && abs(dr)==1);
+    case 6: return abs(df) <= 1 && abs(dr) <= 1 && (df || dr);
+    case 3: {
+        if (abs(df) != abs(dr) || !df) return false;
+        int sf = df>0?1:-1, sr = dr>0?1:-1;
+        int f = (from&7)+sf, r = (from>>3)+sr;
+        while (f != (to&7) || r != (to>>3)) { if (b.sq[r*8+f]) return false; f += sf; r += sr; }
+        return true;
+    }
+    case 4: {
+        if (df && dr) return false;
+        int sf = (df>0)-(df<0), sr = (dr>0)-(dr<0);
+        int f = (from&7)+sf, r = (from>>3)+sr;
+        while (f != (to&7) || r != (to>>3)) { if (b.sq[r*8+f]) return false; f += sf; r += sr; }
+        return true;
+    }
+    case 5: return JB18PieceAttacks(b, from, 3, side, to) || JB18PieceAttacks(b, from, 4, side, to);
+    default: return false;
+    }
+}
+
+static bool JB18SqAttackedBy(const JB18Board &b, int sq, int side) {
+    for (int s = 0; s < 64; s++) {
+        int p = b.sq[s];
+        if ((p > 0 ? 1 : (p < 0 ? -1 : 0)) == side && JB18PieceAttacks(b, s, p < 0 ? -p : p, side, sq))
+            return true;
+    }
+    return false;
+}
+
+static JB18Board JB18DoMove(const JB18Board &b, int from, int to, int promo) {
+    JB18Board a = b;
+    int pt = a.sq[from] < 0 ? -a.sq[from] : a.sq[from];
+    int side = a.sq[from] > 0 ? 1 : -1;
+    if (pt == 1 && to == b.epSq) a.sq[(from >> 3) * 8 + (to & 7)] = 0;
+    a.sq[to] = a.sq[from]; a.sq[from] = 0;
+    if (promo) a.sq[to] = promo * side;
+    if (pt == 6 && abs((to & 7) - (from & 7)) == 2) {
+        int rf, rt;
+        if ((to & 7) > (from & 7)) { rf = (from >> 3) * 8 + 7; rt = (from >> 3) * 8 + 5; }
+        else                        { rf = (from >> 3) * 8;     rt = (from >> 3) * 8 + 3; }
+        a.sq[rt] = a.sq[rf]; a.sq[rf] = 0;
+    }
+    if (pt == 6) a.kSq[side == 1 ? 1 : 0] = to;
+    a.turn = -side; a.epSq = -1;
+    return a;
+}
+
+static double JB18CentreDist(int sq) {
+    return 1.0 - (abs(3.5 - (sq & 7)) + abs(3.5 - (sq >> 3))) / 7.0;
+}
+
+static int JB18GamePhase(const JB18Board &b) {
+    int npm = 0;
+    for (int s = 0; s < 64; s++) {
+        int pt = b.sq[s] < 0 ? -b.sq[s] : b.sq[s];
+        if (pt >= 2 && pt <= 5) npm += JB18_PVAL[pt];
+    }
+    return npm > 26 ? 0 : 1;
+}
+
+static void JB18InstFeatures(const JB18Board &b, int from, int to, int promo, double *f) {
+    memset(f, 0, 22 * sizeof(double));
+    int pt = b.sq[from] < 0 ? -b.sq[from] : b.sq[from];
+    int side = b.sq[from] > 0 ? 1 : -1;
+    int capPt = 0;
+    if (b.sq[to] && (b.sq[to] > 0 ? 1 : -1) == -side)
+        capPt = b.sq[to] < 0 ? -b.sq[to] : b.sq[to];
+    if (pt == 1 && to == b.epSq) capPt = 1;
+
+    if (capPt) {
+        f[0] = 1.0;
+        f[1] = (double)(JB18_PVAL[capPt] - (JB18SqAttackedBy(b, to, -side) ? JB18_PVAL[pt] : 0)) / 9.0;
+    }
+    if (promo) f[3] = 1.0;
+    if (pt == 6 && abs((to & 7) - (from & 7)) == 2) f[4] = 1.0;
+    if (pt >= 1 && pt <= 6) f[4 + pt] = 1.0;
+    f[11] = JB18CentreDist(to);
+    int back = side == 1 ? 0 : 7;
+    if ((pt == 2 || pt == 3) && (from >> 3) == back) f[12] = 1.0;
+    int dr = (to >> 3) - (from >> 3); if (side == -1) dr = -dr;
+    f[13] = (double)(dr > 0 ? dr : 0) / 7.0;
+    if (dr < 0) f[14] = 1.0;
+    if (capPt && JB18_PVAL[capPt] == JB18_PVAL[pt] && pt != 1) f[21] = 1.0;
+    if (pt == 6) f[19] = JB18CentreDist(to) - JB18CentreDist(from);
+
+    JB18Board after = JB18DoMove(b, from, to, promo);
+    int movePt = promo ? promo : pt;
+
+    int oppK = b.kSq[(-side + 1) / 2];
+    if (oppK >= 0 && JB18SqAttackedBy(after, oppK, side)) f[2] = 1.0;
+
+    if (oppK >= 0) {
+        int cnt = 0;
+        for (int dx = -1; dx <= 1; dx++) for (int dy = -1; dy <= 1; dy++) {
+            int kf = (oppK & 7) + dx, kr = (oppK >> 3) + dy;
+            if (kf >= 0 && kf < 8 && kr >= 0 && kr < 8 &&
+                JB18PieceAttacks(after, to, movePt, side, kr * 8 + kf)) cnt++;
+        }
+        f[15] = (double)cnt / 4.0;
+    }
+
+    if (pt != 6 && JB18SqAttackedBy(after, to, -side)) {
+        bool low = false;
+        for (int s = 0; s < 64 && !low; s++) {
+            int ap = after.sq[s], as2 = ap > 0 ? 1 : (ap < 0 ? -1 : 0);
+            if (as2 == -side) {
+                int apt = ap < 0 ? -ap : ap;
+                if (JB18_PVAL[apt] < JB18_PVAL[pt] && JB18PieceAttacks(after, s, apt, -side, to))
+                    low = true;
+            }
+        }
+        if (low || !JB18SqAttackedBy(after, to, side))
+            f[16] = (double)JB18_PVAL[pt] / 9.0;
+    }
+
+    if (pt == 1) {
+        bool passed = true;
+        for (int df2 = -1; df2 <= 1 && passed; df2++) {
+            int pf = (to & 7) + df2; if (pf < 0 || pf >= 8) continue;
+            if (side == 1) { for (int r = (to>>3)+1; r < 8 && passed; r++) if (after.sq[r*8+pf] == -1) passed = false; }
+            else           { for (int r = (to>>3)-1; r >= 0 && passed; r--) if (after.sq[r*8+pf] == 1) passed = false; }
+        }
+        if (passed) f[18] = 1.0;
+    }
+
+    {
+        int cnt = 0;
+        for (int s = 0; s < 64; s++) {
+            int sp = after.sq[s];
+            if ((sp > 0 ? 1 : (sp < 0 ? -1 : 0)) == -side &&
+                JB18PieceAttacks(after, to, movePt, side, s)) cnt++;
+        }
+        f[20] = (double)cnt / 4.0;
+    }
+}
+
 struct JB18State {
     NSDictionary *bookTree;
     NSDictionary *masterBook;
@@ -4924,8 +5113,11 @@ struct JB18State {
     int mood; // 0=Fischer(sharp) 1=Carlsen(solid) 2=Sindarov(rare)
     int gameCount;
     double moodAlpha[3];
+    double instW[2][22];
+    double alphaGM[3];
+    BOOL hasInstinct;
 };
-static JB18State jb18 = {nil, nil, NO, 0, 0, {0.33, 0.34, 0.33}};
+static JB18State jb18 = {nil, nil, NO, 0, 0, {0.33, 0.34, 0.33}, {{0}}, {0}, NO};
 
 static std::string JB18FenToEPD(const char *fen) {
     std::string s(fen);
@@ -4954,6 +5146,37 @@ static void JB18LoadBooks(void) {
         NSLog(@"[JB-18] Opening book loaded: %lu positions", (unsigned long)jb18.bookTree.count);
     if (jb18.masterBook)
         NSLog(@"[JB-18] Master book loaded: %lu positions", (unsigned long)jb18.masterBook.count);
+
+    NSString *instPath = [dir stringByAppendingPathComponent:@"jb18_instinct.json"];
+    NSData *instData = [NSData dataWithContentsOfFile:instPath];
+    if (instData) {
+        NSDictionary *instDict = [NSJSONSerialization JSONObjectWithData:instData options:0 error:nil];
+        NSArray *w = instDict[@"w"];
+        if ([w isKindOfClass:[NSArray class]] && w.count == 2) {
+            BOOL ok = YES;
+            for (int phase = 0; phase < 2; phase++) {
+                NSArray *row = w[phase];
+                if (![row isKindOfClass:[NSArray class]] || row.count != 22) { ok = NO; break; }
+                for (int i = 0; i < 22; i++) jb18.instW[phase][i] = [row[i] doubleValue];
+            }
+            if (ok) {
+                jb18.hasInstinct = YES;
+                NSLog(@"[JB-18] Master instinct loaded (2x22 weights)");
+            }
+        }
+    }
+
+    NSString *wPath = [dir stringByAppendingPathComponent:@"jb18_weights.json"];
+    NSData *wData = [NSData dataWithContentsOfFile:wPath];
+    if (wData) {
+        NSDictionary *wDict = [NSJSONSerialization JSONObjectWithData:wData options:0 error:nil];
+        NSArray *alphaGM = wDict[@"theta"][@"alpha_gm"];
+        if ([alphaGM isKindOfClass:[NSArray class]] && alphaGM.count == 3) {
+            for (int i = 0; i < 3; i++) jb18.alphaGM[i] = [alphaGM[i] doubleValue];
+            NSLog(@"[JB-18] Weights loaded (alpha_gm: %.3f/%.3f/%.3f)",
+                  jb18.alphaGM[0], jb18.alphaGM[1], jb18.alphaGM[2]);
+        }
+    }
 }
 
 static void JB18NewGame(void) {
@@ -5183,7 +5406,17 @@ done:
         }
     }
 
-    // Boltzmann selection from scored moves (personality-driven temperature)
+    // Parse board for instinct scoring
+    JB18Board instBoard;
+    int instPhase = 0;
+    double instAlpha = 0;
+    if (jb18.hasInstinct) {
+        JB18ParseBoard(fen, instBoard);
+        instPhase = JB18GamePhase(instBoard);
+        instAlpha = jb18.alphaGM[jb18.mood];
+    }
+
+    // Boltzmann selection from scored moves (personality + master instinct)
     double tau = 0.08 + 0.04 * jb18.moodAlpha[2];
 
     std::vector<std::pair<std::string, double>> eligible;
@@ -5198,7 +5431,24 @@ done:
         double sum = 0;
         std::vector<double> probs;
         for (auto &e : eligible) {
-            double p = exp((e.second - maxS) / (tau * 100.0));
+            double instLogit = 0;
+            if (jb18.hasInstinct && e.first.size() >= 4) {
+                int from = (e.first[1] - '1') * 8 + (e.first[0] - 'a');
+                int to   = (e.first[3] - '1') * 8 + (e.first[2] - 'a');
+                int pm = 0;
+                if (e.first.size() >= 5) {
+                    switch (e.first[4]) {
+                        case 'q': pm=5; break; case 'r': pm=4; break;
+                        case 'b': pm=3; break; case 'n': pm=2; break;
+                        default: break;
+                    }
+                }
+                double feat[22];
+                JB18InstFeatures(instBoard, from, to, pm, feat);
+                for (int fi = 0; fi < 22; fi++)
+                    instLogit += jb18.instW[instPhase][fi] * feat[fi];
+            }
+            double p = exp((e.second - maxS) / (tau * 100.0) + instAlpha * instLogit);
             probs.push_back(p);
             sum += p;
         }
@@ -5209,13 +5459,14 @@ done:
         }
         bestMove = eligible[pick].first;
         if (pick > 0) {
-            NSLog(@"[JB-18] Personality pick: %s (score %d) over best %s (score %d), mood=%d",
+            NSLog(@"[JB-18] Instinct pick: %s (score %d) over best %s (score %d), mood=%d, phase=%d",
                   bestMove.c_str(), (int)eligible[pick].second,
-                  eligible[0].first.c_str(), (int)eligible[0].second, jb18.mood);
+                  eligible[0].first.c_str(), (int)eligible[0].second, jb18.mood, instPhase);
         }
     }
-    NSLog(@"[JB-18] Move: %s (ply: %d, elo: %d, depth: %d, window: %dcp, reused: %d)",
-          bestMove.c_str(), ply, elo, ep.depth, ep.window, (int)reused);
+    NSLog(@"[JB-18] Move: %s (ply: %d, elo: %d, depth: %d, window: %dcp, instinct: %s, reused: %d)",
+          bestMove.c_str(), ply, elo, ep.depth, ep.window,
+          jb18.hasInstinct ? "on" : "off", (int)reused);
     return YES;
 }
 

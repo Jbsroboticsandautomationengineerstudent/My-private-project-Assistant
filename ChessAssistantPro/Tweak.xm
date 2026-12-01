@@ -4896,7 +4896,7 @@ static JB18EloParams JB18InterpolateElo(int elo) {
     static const int    deltas[]   = {400,  110,  25,   18,   15,   15};
     static const double pBlinks[]  = {0.10, 0.12, 0.05, 0.01, 0.002,0.0015};
     static const int    dBlinks[]  = {700,  450,  220,  150,  120,  110};
-    static const int    times[]    = {500,  1000, 2000, 3000, 5000, 8000};
+    static const int    times[]    = {100,  200,  400,  800,  1500, 2000};
     static const int N = 6;
 
     if (elo <= anchors[0])
@@ -5297,6 +5297,7 @@ struct JB18Brain {
     double oppAggression, oppGreed, frustCarry;
     BOOL playGambit;
 };
+static const int kJB18NumMasters = 12;
 static JB18Brain jb18Brain = {0,0,0,0,0, 6,0,-1,0, {0},0, 0.3,0.3,0, NO};
 
 static int JB18KingZoneAttacks(const JB18Board &b, int kingSide) {
@@ -5324,23 +5325,33 @@ static void JB18BrainNewGame(void) {
     memset(jb18Brain.inspTilt, 0, sizeof(jb18Brain.inspTilt));
     jb18Brain.inspRisk = 0;
     if (arc4random_uniform(100) < 80) {
-        jb18Brain.inspiration = arc4random_uniform(7);
-        static const double IT[7][7] = {
-            { 0.08,-0.05, 0.10,-0.03, 0.15, 0.05, 0.20},
-            { 0.00, 0.00, 0.12,-0.05, 0.25, 0.10, 0.15},
-            {-0.03, 0.05, 0.08,-0.02, 0.18, 0.08, 0.12},
-            { 0.02, 0.03, 0.15, 0.05, 0.20, 0.03, 0.10},
-            { 0.10,-0.02, 0.08,-0.08, 0.12, 0.00, 0.18},
-            { 0.06, 0.10, 0.12, 0.15,-0.05, 0.08,-0.03},
-            { 0.04, 0.12, 0.05, 0.10,-0.02, 0.06, 0.00},
+        jb18Brain.inspiration = arc4random_uniform(kJB18NumMasters);
+        //                      ctrl   thrift psych  skate  hack   faith  pioneer
+        static const double IT[12][7] = {
+            { 0.08,-0.05, 0.10,-0.03, 0.15, 0.05, 0.20}, // Morphy
+            { 0.00, 0.00, 0.12,-0.05, 0.25, 0.10, 0.15}, // Tal
+            {-0.03, 0.05, 0.08,-0.02, 0.18, 0.08, 0.12}, // Alekhine
+            { 0.02, 0.03, 0.15, 0.05, 0.20, 0.03, 0.10}, // Kasparov
+            { 0.10,-0.02, 0.08,-0.08, 0.12, 0.00, 0.18}, // Fischer
+            { 0.06, 0.10, 0.12, 0.15,-0.05, 0.08,-0.03}, // Carlsen
+            { 0.04, 0.12, 0.05, 0.10,-0.02, 0.06, 0.00}, // Caruana
+            { 0.12, 0.15,-0.05, 0.08,-0.08, 0.02,-0.05}, // Capablanca
+            { 0.15, 0.12, 0.08, 0.10,-0.10, 0.05,-0.08}, // Karpov
+            { 0.10, 0.18, 0.06, 0.12,-0.12, 0.08,-0.03}, // Kramnik
+            { 0.03,-0.05, 0.08, 0.05, 0.22, 0.10, 0.12}, // PolgarJ
+            {-0.05,-0.08, 0.15,-0.03, 0.25, 0.12, 0.18}, // Shirov
         };
-        static const double IR[7] = {0.15, 0.25, 0.20, 0.18, 0.10, -0.10, -0.05};
+        static const double IR[12] = {
+            0.15, 0.25, 0.20, 0.18, 0.10, -0.10, -0.05,
+            -0.15, -0.10, -0.12, 0.20, 0.30
+        };
         for (int i = 0; i < 7; i++) jb18Brain.inspTilt[i] = IT[jb18Brain.inspiration][i];
         jb18Brain.inspRisk = IR[jb18Brain.inspiration];
     }
     jb18Brain.oppAggression = 0.8 * jb18Brain.oppAggression + 0.2 * 0.3;
     jb18Brain.oppGreed = 0.8 * jb18Brain.oppGreed + 0.2 * 0.3;
-    static const char *M[] = {"Morphy","Tal","Alekhine","Kasparov","Fischer","Carlsen","Caruana"};
+    static const char *M[] = {"Morphy","Tal","Alekhine","Kasparov","Fischer","Carlsen","Caruana",
+                               "Capablanca","Karpov","Kramnik","PolgarJ","Shirov"};
     NSLog(@"[JB-18] Brain: gambit=%s, inspiration=%s",
           jb18Brain.playGambit?"yes":"no", jb18Brain.inspiration>=0?M[jb18Brain.inspiration]:"none");
 }
@@ -5879,8 +5890,12 @@ done:
     JB18BrainFeel(instBoard, brainSide, bestScoreVal);
     JB18BrainUpdatePlan(instBoard, brainSide, bestScoreVal, ply);
 
-    // Blink (oversight): brain frustration/fear/fatigue multiply probability
-    double blinkP = ep.pBlink * JB18BrainBlinkMult(elo, ply);
+    // Personality influence fades to zero at high Elo for maximum strength
+    double persScale = fmax(0.0, (2800.0 - elo) / 1400.0);
+    persScale = persScale * persScale;
+
+    // Blink (oversight): scaled down at high Elo, brain frustration/fear/fatigue multiply
+    double blinkP = persScale * ep.pBlink * JB18BrainBlinkMult(elo, ply);
     double blinkRoll = (double)arc4random() / UINT32_MAX;
     if (blinkP > 0 && blinkRoll < blinkP && scoredMoves.size() > 1) {
         std::vector<std::pair<std::string, int>> blinkPool;
@@ -5968,10 +5983,10 @@ done:
             // Lesson penalty from memory
             double lesP = JB18MemLessonPenalty(fen, e.first.c_str()) / 300.0;
 
-            // Combined exponent
+            // Combined exponent (personality terms scaled by Elo)
             double exponent = (e.second - maxS) / (tau * 100.0)
-                + instAlpha * instLogit
-                + 0.3 * persJ + brainJ + baitJ - lesP;
+                + persScale * (instAlpha * instLogit
+                + 0.3 * persJ + brainJ + baitJ) - lesP;
             double p = exp(exponent);
             probs.push_back(p);
             sumP += p;

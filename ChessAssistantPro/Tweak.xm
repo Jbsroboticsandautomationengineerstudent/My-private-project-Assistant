@@ -1662,7 +1662,7 @@ static dispatch_queue_t CAPEngineQueue(void) {
 static BOOL CAPExternalEngineMove(const char *path, const char *fen,
                                   BOOL stockfish19, int requestedElo,
                                   std::string &bestMove);
-static BOOL CAPExternalJB18Move(const char *fen, std::string &bestMove);
+static BOOL CAPExternalJB18Move(const char *fen, int elo, std::string &bestMove);
 static std::atomic<uint64_t> engineGeneration{0};
 static int CAPRequestedStockfishElo(void);
 
@@ -4880,6 +4880,43 @@ done:
 // Ported from jerichbrylle18.py / jb18_book.py / jb18_brain.py
 // ---------------------------------------------------------------------------
 
+struct JB18EloParams {
+    int depth;
+    int window;
+    double pBlink;
+    int deltaBlink;
+    int timeMs;
+};
+
+static JB18EloParams JB18InterpolateElo(int elo) {
+    static const int    anchors[]  = {400,  1200, 1987, 2400, 2700, 2800};
+    static const int    depths[]   = {1,    2,    4,    6,    10,   14};
+    static const int    deltas[]   = {400,  110,  25,   18,   15,   15};
+    static const double pBlinks[]  = {0.10, 0.12, 0.05, 0.01, 0.002,0.0015};
+    static const int    dBlinks[]  = {700,  450,  220,  150,  120,  110};
+    static const int    times[]    = {500,  1000, 2000, 3000, 5000, 8000};
+    static const int N = 6;
+
+    if (elo <= anchors[0])
+        return {depths[0], deltas[0], pBlinks[0], dBlinks[0], times[0]};
+    if (elo >= anchors[N - 1])
+        return {depths[N-1], deltas[N-1], pBlinks[N-1], dBlinks[N-1], times[N-1]};
+
+    int i = 0;
+    while (i < N - 2 && anchors[i + 1] < elo) i++;
+    double t = (double)(elo - anchors[i]) / (anchors[i + 1] - anchors[i]);
+
+    JB18EloParams p;
+    p.depth      = (int)(depths[i]  + t * (depths[i+1]  - depths[i])  + 0.5);
+    p.window     = (int)(deltas[i]  + t * (deltas[i+1]  - deltas[i])  + 0.5);
+    p.pBlink     = pBlinks[i] + t * (pBlinks[i+1] - pBlinks[i]);
+    p.deltaBlink = (int)(dBlinks[i] + t * (dBlinks[i+1] - dBlinks[i]) + 0.5);
+    p.timeMs     = (int)(times[i]   + t * (times[i+1]   - times[i])   + 0.5);
+    if (p.depth < 1) p.depth = 1;
+    if (p.timeMs < 200) p.timeMs = 200;
+    return p;
+}
+
 struct JB18State {
     NSDictionary *bookTree;
     NSDictionary *masterBook;
@@ -4984,10 +5021,9 @@ static std::string JB18BookLookup(const char *fen) {
     return candidates.back().uci;
 }
 
-static BOOL CAPExternalJB18Move(const char *fen, std::string &bestMove) {
+static BOOL CAPExternalJB18Move(const char *fen, int elo, std::string &bestMove) {
     if (!fen) return NO;
-    // Keep jb18core warm across moves (same pattern as Stockfish).
-    // Only accessed from the serial CAPEngineQueue.
+    JB18EloParams ep = JB18InterpolateElo(elo);
     static int jb18Input = -1, jb18Output = -1;
     static pid_t jb18Pid = 0;
     static int jb18LastPly = -1;
@@ -5072,9 +5108,10 @@ static BOOL CAPExternalJB18Move(const char *fen, std::string &bestMove) {
         jb18SentNewgame = YES;
     }
 
-    std::string scoreCmd = "score -1 12 2000 fen ";
-    scoreCmd += fen;
-    writeLine(scoreCmd.c_str());
+    char scoreBuf[512];
+    snprintf(scoreBuf, sizeof(scoreBuf), "score -1 %d %d fen %s",
+             ep.depth, ep.timeMs, fen);
+    writeLine(scoreBuf);
 
     BOOL success = NO;
     char buf[8192];
@@ -5126,14 +5163,32 @@ done:
         return NO;
     }
 
-    // Boltzmann selection from scored moves (personality-driven temperature)
-    double tau = 0.08 + 0.04 * jb18.moodAlpha[2]; // Sindarov mood -> more variety
     int bestScoreVal = scoredMoves[0].second;
-    int window = 80; // cp tolerance window (D-43 calibrated for ~2000 Elo)
+
+    // Blink (oversight): small chance of picking a move outside the best window
+    double blinkRoll = (double)arc4random() / UINT32_MAX;
+    if (ep.pBlink > 0 && blinkRoll < ep.pBlink && scoredMoves.size() > 1) {
+        std::vector<std::pair<std::string, int>> blinkPool;
+        for (auto &mv : scoredMoves) {
+            if (mv.second < bestScoreVal - ep.window &&
+                mv.second >= bestScoreVal - ep.deltaBlink)
+                blinkPool.push_back(mv);
+        }
+        if (!blinkPool.empty()) {
+            size_t idx = arc4random_uniform((uint32_t)blinkPool.size());
+            bestMove = blinkPool[idx].first;
+            NSLog(@"[JB-18] Blink move: %s (score %d, best %d, elo %d)",
+                  bestMove.c_str(), blinkPool[idx].second, bestScoreVal, elo);
+            return YES;
+        }
+    }
+
+    // Boltzmann selection from scored moves (personality-driven temperature)
+    double tau = 0.08 + 0.04 * jb18.moodAlpha[2];
 
     std::vector<std::pair<std::string, double>> eligible;
     for (auto &mv : scoredMoves) {
-        if (mv.second >= bestScoreVal - window)
+        if (mv.second >= bestScoreVal - ep.window)
             eligible.push_back({mv.first, (double)mv.second});
     }
     if (eligible.size() <= 1 || tau < 0.001) {
@@ -5159,8 +5214,8 @@ done:
                   eligible[0].first.c_str(), (int)eligible[0].second, jb18.mood);
         }
     }
-    NSLog(@"[JB-18] Move: %s (ply: %d, %lu candidates, reused: %d)",
-          bestMove.c_str(), ply, (unsigned long)scoredMoves.size(), (int)reused);
+    NSLog(@"[JB-18] Move: %s (ply: %d, elo: %d, depth: %d, window: %dcp, reused: %d)",
+          bestMove.c_str(), ply, elo, ep.depth, ep.window, (int)reused);
     return YES;
 }
 
@@ -5209,7 +5264,7 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
         BOOL found = NO;
         @try {
             if (useJB18) {
-                found = CAPExternalJB18Move(position.UTF8String, move);
+                found = CAPExternalJB18Move(position.UTF8String, requestedElo, move);
             } else {
                 found = CAPExternalEngineMove(kStockfish19Path, position.UTF8String,
                                               YES, requestedElo, move);

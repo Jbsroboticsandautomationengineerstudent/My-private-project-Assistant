@@ -54,6 +54,7 @@ static NSString *const kWinEveryGameKey = @"ChessAssistantPro_WinEveryGame";
 static const char *kStockfish19Path = "/var/jb/usr/bin/stockfish19";
 static const char *kTriumviratusPath = "/var/jb/usr/bin/triumviratus";
 static const char *kJB18CorePath = "/var/jb/usr/bin/jb18core";
+static const char *kJB18DataDir = "/var/jb/usr/share/jb18";
 static const int kEloPresets[] = {
     400, 600, 800, 900, 1000, 1200, 1320,
     1400, 1600, 1800, 2000, 2400, 2800, 3200
@@ -4874,8 +4875,131 @@ done:
     return success;
 }
 
+// ---------------------------------------------------------------------------
+// JB-18 Full Pipeline: opening book, personality, Boltzmann move selection
+// Ported from jerichbrylle18.py / jb18_book.py / jb18_brain.py
+// ---------------------------------------------------------------------------
+
+struct JB18State {
+    NSDictionary *bookTree;
+    NSDictionary *masterBook;
+    BOOL loaded;
+    int mood; // 0=Fischer(sharp) 1=Carlsen(solid) 2=Sindarov(rare)
+    int gameCount;
+    double moodAlpha[3];
+};
+static JB18State jb18 = {nil, nil, NO, 0, 0, {0.33, 0.34, 0.33}};
+
+static std::string JB18FenToEPD(const char *fen) {
+    std::string s(fen);
+    int spaces = 0;
+    for (size_t i = 0; i < s.size(); i++) {
+        if (s[i] == ' ') { spaces++; if (spaces == 4) return s.substr(0, i); }
+    }
+    return s;
+}
+
+static void JB18LoadBooks(void) {
+    if (jb18.loaded) return;
+    jb18.loaded = YES;
+    NSString *dir = [NSString stringWithUTF8String:kJB18DataDir];
+    for (NSString *name in @[@"jb18_openings.json", @"jb18_masterbook.json"]) {
+        NSString *path = [dir stringByAppendingPathComponent:name];
+        NSData *data = [NSData dataWithContentsOfFile:path];
+        if (!data) continue;
+        NSDictionary *d = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        NSDictionary *tree = d[@"tree"];
+        if (!tree) continue;
+        if ([name hasPrefix:@"jb18_opening"]) jb18.bookTree = tree;
+        else jb18.masterBook = tree;
+    }
+    if (jb18.bookTree)
+        NSLog(@"[JB-18] Opening book loaded: %lu positions", (unsigned long)jb18.bookTree.count);
+    if (jb18.masterBook)
+        NSLog(@"[JB-18] Master book loaded: %lu positions", (unsigned long)jb18.masterBook.count);
+}
+
+static void JB18NewGame(void) {
+    jb18.gameCount++;
+    int r = arc4random_uniform(100);
+    if (r < 40) jb18.mood = 0;      // Fischer: sharp
+    else if (r < 75) jb18.mood = 1;  // Carlsen: solid
+    else jb18.mood = 2;              // Sindarov: rare sidelines
+    jb18.moodAlpha[0] = jb18.mood == 0 ? 0.6 : 0.2;
+    jb18.moodAlpha[1] = jb18.mood == 1 ? 0.6 : 0.2;
+    jb18.moodAlpha[2] = jb18.mood == 2 ? 0.6 : 0.2;
+    static const char *names[] = {"Fischer", "Carlsen", "Sindarov"};
+    NSLog(@"[JB-18] New game #%d, mood: %s", jb18.gameCount, names[jb18.mood]);
+}
+
+static std::string JB18BookLookup(const char *fen) {
+    JB18LoadBooks();
+    if (!jb18.bookTree) return "";
+    std::string epd = JB18FenToEPD(fen);
+    NSString *key = [NSString stringWithUTF8String:epd.c_str()];
+    NSDictionary *node = jb18.bookTree[key];
+    if (!node || node.count == 0) {
+        if (jb18.masterBook) {
+            node = jb18.masterBook[key];
+            if (!node || node.count == 0) return "";
+        } else return "";
+    }
+    if ([key isEqualToString:@"@names"]) return "";
+    struct Candidate { std::string uci; double score; int n; };
+    std::vector<Candidate> candidates;
+    for (NSString *uci in node) {
+        if ([uci isEqualToString:@"@names"]) continue;
+        NSDictionary *entry = node[uci];
+        if (![entry isKindOfClass:[NSDictionary class]]) continue;
+        int n = [entry[@"n"] intValue];
+        int sharp = [entry[@"sharp"] intValue];
+        NSString *name = entry[@"name"];
+        double pop = log(1.0 + n) / log(1.0 + 20.0);
+        double sharpRatio = (double)sharp / fmax(1.0, (double)n) * 2.0;
+        if (sharpRatio > 1.0) sharpRatio = 1.0;
+        BOOL isSolid = NO;
+        if (name) {
+            NSString *lower = [name lowercaseString];
+            for (NSString *w in @[@"defense", @"system", @"classical", @"closed",
+                                   @"london", @"catalan", @"berlin", @"caro-kann", @"slav"]) {
+                if ([lower containsString:w]) { isSolid = YES; break; }
+            }
+        }
+        double solid = isSolid ? 1.0 : 0.4;
+        double rare = 1.0 - pop;
+        double taste = 0.9 * pop
+            + jb18.moodAlpha[0] * 0.6 * sharpRatio
+            + jb18.moodAlpha[1] * 0.4 * solid
+            + jb18.moodAlpha[2] * 0.45 * rare;
+        double noise = ((double)arc4random() / UINT32_MAX - 0.5) * 0.3;
+        candidates.push_back({[uci UTF8String], taste + noise, n});
+    }
+    if (candidates.empty()) return "";
+    double maxScore = -1e9;
+    for (auto &c : candidates) if (c.score > maxScore) maxScore = c.score;
+    double sum = 0;
+    for (auto &c : candidates) { c.score = exp((c.score - maxScore) * 5.0); sum += c.score; }
+    double r = (double)arc4random() / UINT32_MAX * sum;
+    for (auto &c : candidates) { r -= c.score; if (r <= 0) return c.uci; }
+    return candidates.back().uci;
+}
+
 static BOOL CAPExternalJB18Move(const char *fen, std::string &bestMove) {
-    if (!fen || access(kJB18CorePath, X_OK) != 0) return NO;
+    if (!fen) return NO;
+    static int lastPly = -1;
+    int ply = CAPFenPly(fen);
+    if (ply <= 1 && lastPly > 1) JB18NewGame();
+    if (jb18.gameCount == 0) JB18NewGame();
+    lastPly = ply;
+
+    std::string bookMove = JB18BookLookup(fen);
+    if (!bookMove.empty() && bookMove.size() >= 4) {
+        bestMove = bookMove;
+        NSLog(@"[JB-18] Book move: %s (mood: %d, ply: %d)", bookMove.c_str(), jb18.mood, ply);
+        return YES;
+    }
+
+    if (access(kJB18CorePath, X_OK) != 0) return NO;
     int input[2] = {-1, -1}, output[2] = {-1, -1};
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, input) != 0) return NO;
     if (pipe(output) != 0) { close(input[0]); close(input[1]); return NO; }
@@ -4905,7 +5029,6 @@ static BOOL CAPExternalJB18Move(const char *fen, std::string &bestMove) {
     };
 
     writeLine("newgame");
-
     std::string scoreCmd = "score -1 12 2000 fen ";
     scoreCmd += fen;
     writeLine(scoreCmd.c_str());
@@ -4913,6 +5036,8 @@ static BOOL CAPExternalJB18Move(const char *fen, std::string &bestMove) {
     BOOL success = NO;
     char buf[8192];
     std::string accumulated;
+    std::vector<std::pair<std::string, int>> scoredMoves;
+
     while (true) {
         ssize_t n = read(output[0], buf, sizeof(buf) - 1);
         if (n <= 0) break;
@@ -4929,10 +5054,11 @@ static BOOL CAPExternalJB18Move(const char *fen, std::string &bestMove) {
                 iss >> token; // depth
                 iss >> token; // nodes
                 iss >> token; // seldepth
-                if (iss >> token) {
-                    bestMove = token;
-                    success = YES;
-                }
+                std::string moveUci;
+                int moveScore;
+                while (iss >> moveUci >> moveScore)
+                    scoredMoves.push_back({moveUci, moveScore});
+                if (!scoredMoves.empty()) success = YES;
                 goto done;
             }
         }
@@ -4942,7 +5068,44 @@ done:
     close(input[1]); close(output[0]);
     kill(pid, SIGKILL);
     while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
-    return success;
+
+    if (!success || scoredMoves.empty()) return NO;
+
+    // Boltzmann selection from scored moves (personality-driven temperature)
+    // tau calibrated per JB-18 spec: lower = more deterministic, higher = more variety
+    double tau = 0.08 + 0.04 * jb18.moodAlpha[2]; // Sindarov mood -> more variety
+    int bestScore = scoredMoves[0].second;
+    int window = 80; // cp tolerance window (D-43 calibrated for ~2000 Elo)
+
+    std::vector<std::pair<std::string, double>> eligible;
+    for (auto &mv : scoredMoves) {
+        if (mv.second >= bestScore - window)
+            eligible.push_back({mv.first, (double)mv.second});
+    }
+    if (eligible.size() <= 1 || tau < 0.001) {
+        bestMove = scoredMoves[0].first;
+    } else {
+        double maxS = eligible[0].second;
+        double sum = 0;
+        std::vector<double> probs;
+        for (auto &e : eligible) {
+            double p = exp((e.second - maxS) / (tau * 100.0));
+            probs.push_back(p);
+            sum += p;
+        }
+        double r = (double)arc4random() / UINT32_MAX * sum;
+        size_t pick = eligible.size() - 1;
+        for (size_t i = 0; i < eligible.size(); i++) {
+            r -= probs[i]; if (r <= 0) { pick = i; break; }
+        }
+        bestMove = eligible[pick].first;
+        if (pick > 0) {
+            NSLog(@"[JB-18] Personality pick: %s (score %d) over best %s (score %d), mood=%d",
+                  bestMove.c_str(), (int)eligible[pick].second,
+                  eligible[0].first.c_str(), (int)eligible[0].second, jb18.mood);
+        }
+    }
+    return YES;
 }
 
 static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,

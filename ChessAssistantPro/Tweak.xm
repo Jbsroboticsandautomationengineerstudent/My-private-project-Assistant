@@ -4986,12 +4986,19 @@ static std::string JB18BookLookup(const char *fen) {
 
 static BOOL CAPExternalJB18Move(const char *fen, std::string &bestMove) {
     if (!fen) return NO;
-    static int lastPly = -1;
-    int ply = CAPFenPly(fen);
-    if (ply <= 1 && lastPly > 1) JB18NewGame();
-    if (jb18.gameCount == 0) JB18NewGame();
-    lastPly = ply;
+    // Keep jb18core warm across moves (same pattern as Stockfish).
+    // Only accessed from the serial CAPEngineQueue.
+    static int jb18Input = -1, jb18Output = -1;
+    static pid_t jb18Pid = 0;
+    static int jb18LastPly = -1;
+    static BOOL jb18SentNewgame = NO;
 
+    int ply = CAPFenPly(fen);
+    BOOL isNewGame = (ply <= 1 && jb18LastPly > 1) || jb18.gameCount == 0;
+    if (isNewGame) JB18NewGame();
+    jb18LastPly = ply;
+
+    // Opening book lookup first
     std::string bookMove = JB18BookLookup(fen);
     if (!bookMove.empty() && bookMove.size() >= 4) {
         bestMove = bookMove;
@@ -5000,35 +5007,71 @@ static BOOL CAPExternalJB18Move(const char *fen, std::string &bestMove) {
     }
 
     if (access(kJB18CorePath, X_OK) != 0) return NO;
-    int input[2] = {-1, -1}, output[2] = {-1, -1};
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, input) != 0) return NO;
-    if (pipe(output) != 0) { close(input[0]); close(input[1]); return NO; }
-    int noSigPipe = 1;
-    if (setsockopt(input[1], SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, sizeof(noSigPipe)) != 0) {
-        close(input[0]); close(input[1]); close(output[0]); close(output[1]);
-        return NO;
+
+    // Check if the warm process is still alive
+    if (jb18Pid > 0) {
+        int wstat = 0;
+        pid_t exited;
+        do { exited = waitpid(jb18Pid, &wstat, WNOHANG); }
+        while (exited < 0 && errno == EINTR);
+        if (exited != 0) {
+            close(jb18Input); close(jb18Output);
+            jb18Input = jb18Output = -1;
+            jb18Pid = 0;
+            jb18SentNewgame = NO;
+        }
     }
-    posix_spawn_file_actions_t actions;
-    posix_spawn_file_actions_init(&actions);
-    posix_spawn_file_actions_adddup2(&actions, input[0], STDIN_FILENO);
-    posix_spawn_file_actions_adddup2(&actions, output[1], STDOUT_FILENO);
-    posix_spawn_file_actions_adddup2(&actions, output[1], STDERR_FILENO);
-    posix_spawn_file_actions_addclose(&actions, input[1]);
-    posix_spawn_file_actions_addclose(&actions, output[0]);
-    char *const arguments[] = {const_cast<char *>(kJB18CorePath), nullptr};
+
+    // Spawn jb18core if needed
+    BOOL reused = jb18Pid > 0;
+    int inFd = -1, outFd = -1;
     pid_t pid = 0;
-    int status = posix_spawn(&pid, kJB18CorePath, &actions, nullptr, arguments, environ);
-    posix_spawn_file_actions_destroy(&actions);
-    close(input[0]); close(output[1]);
-    if (status != 0) { close(input[1]); close(output[0]); return NO; }
+    if (reused) {
+        inFd = jb18Input;
+        outFd = jb18Output;
+        pid = jb18Pid;
+    } else {
+        int input[2] = {-1, -1}, output[2] = {-1, -1};
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, input) != 0) return NO;
+        if (pipe(output) != 0) { close(input[0]); close(input[1]); return NO; }
+        int noSigPipe = 1;
+        if (setsockopt(input[1], SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, sizeof(noSigPipe)) != 0) {
+            close(input[0]); close(input[1]); close(output[0]); close(output[1]);
+            return NO;
+        }
+        posix_spawn_file_actions_t actions;
+        posix_spawn_file_actions_init(&actions);
+        posix_spawn_file_actions_adddup2(&actions, input[0], STDIN_FILENO);
+        posix_spawn_file_actions_adddup2(&actions, output[1], STDOUT_FILENO);
+        posix_spawn_file_actions_adddup2(&actions, output[1], STDERR_FILENO);
+        posix_spawn_file_actions_addclose(&actions, input[1]);
+        posix_spawn_file_actions_addclose(&actions, output[0]);
+        char *const arguments[] = {const_cast<char *>(kJB18CorePath), nullptr};
+        int status = posix_spawn(&pid, kJB18CorePath, &actions, nullptr, arguments, environ);
+        posix_spawn_file_actions_destroy(&actions);
+        close(input[0]); close(output[1]);
+        if (status != 0) { close(input[1]); close(output[0]); return NO; }
+        inFd = input[1];
+        outFd = output[0];
+        jb18Input = inFd;
+        jb18Output = outFd;
+        jb18Pid = pid;
+        jb18SentNewgame = NO;
+        NSLog(@"[JB-18] Spawned jb18core pid=%d", (int)pid);
+    }
 
     auto writeLine = [&](const char *cmd) {
         std::string line(cmd);
         line += '\n';
-        write(input[1], line.c_str(), line.size());
+        write(inFd, line.c_str(), line.size());
     };
 
-    writeLine("newgame");
+    // Send newgame only on actual new game (resets TT)
+    if (isNewGame || !jb18SentNewgame) {
+        writeLine("newgame");
+        jb18SentNewgame = YES;
+    }
+
     std::string scoreCmd = "score -1 12 2000 fen ";
     scoreCmd += fen;
     writeLine(scoreCmd.c_str());
@@ -5039,8 +5082,14 @@ static BOOL CAPExternalJB18Move(const char *fen, std::string &bestMove) {
     std::vector<std::pair<std::string, int>> scoredMoves;
 
     while (true) {
-        ssize_t n = read(output[0], buf, sizeof(buf) - 1);
-        if (n <= 0) break;
+        ssize_t n = read(outFd, buf, sizeof(buf) - 1);
+        if (n <= 0) {
+            // Process died mid-read; invalidate cache
+            jb18Input = jb18Output = -1;
+            jb18Pid = 0;
+            jb18SentNewgame = NO;
+            break;
+        }
         buf[n] = '\0';
         accumulated += buf;
         size_t pos;
@@ -5064,22 +5113,27 @@ static BOOL CAPExternalJB18Move(const char *fen, std::string &bestMove) {
         }
     }
 done:
-    writeLine("quit");
-    close(input[1]); close(output[0]);
-    kill(pid, SIGKILL);
-    while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
-
-    if (!success || scoredMoves.empty()) return NO;
+    if (!success || scoredMoves.empty()) {
+        // Core failed; kill it so next call spawns fresh
+        if (jb18Pid > 0) {
+            close(jb18Input); close(jb18Output);
+            kill(jb18Pid, SIGKILL);
+            while (waitpid(jb18Pid, nullptr, 0) < 0 && errno == EINTR) {}
+            jb18Input = jb18Output = -1;
+            jb18Pid = 0;
+            jb18SentNewgame = NO;
+        }
+        return NO;
+    }
 
     // Boltzmann selection from scored moves (personality-driven temperature)
-    // tau calibrated per JB-18 spec: lower = more deterministic, higher = more variety
     double tau = 0.08 + 0.04 * jb18.moodAlpha[2]; // Sindarov mood -> more variety
-    int bestScore = scoredMoves[0].second;
+    int bestScoreVal = scoredMoves[0].second;
     int window = 80; // cp tolerance window (D-43 calibrated for ~2000 Elo)
 
     std::vector<std::pair<std::string, double>> eligible;
     for (auto &mv : scoredMoves) {
-        if (mv.second >= bestScore - window)
+        if (mv.second >= bestScoreVal - window)
             eligible.push_back({mv.first, (double)mv.second});
     }
     if (eligible.size() <= 1 || tau < 0.001) {
@@ -5105,6 +5159,8 @@ done:
                   eligible[0].first.c_str(), (int)eligible[0].second, jb18.mood);
         }
     }
+    NSLog(@"[JB-18] Move: %s (ply: %d, %lu candidates, reused: %d)",
+          bestMove.c_str(), ply, (unsigned long)scoredMoves.size(), (int)reused);
     return YES;
 }
 
@@ -5145,10 +5201,7 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
         originalEngineGo(fen, arg1, arg2, arg3, forwarded);
         return;
     }
-    if (useJB18 && access(kJB18CorePath, X_OK) != 0) {
-        originalEngineGo(fen, arg1, arg2, arg3, forwarded);
-        return;
-    }
+    // JB-18 handles its own binary check internally (book moves work without binary)
     if (!position) { originalEngineGo(fen, arg1, arg2, arg3, forwarded); return; }
     dispatch_async(CAPEngineQueue(), ^{
         if (engineGeneration.load() != request) return;

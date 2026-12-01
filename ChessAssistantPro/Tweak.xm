@@ -529,10 +529,12 @@ static NSString *CAPPositionKey(NSString *fen);
 
 static CAPAutoEngine CAPSelectedAutoEngine(void) {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    if (![defaults objectForKey:kAutoEngineKey])
-        return [defaults boolForKey:@"ChessAssist_UseMaia"] ? CAPAutoEngineMaia :
-            ([defaults integerForKey:kGodEngineKey] == 1 ?
-             CAPAutoEngineTriumviratus : CAPAutoEngineStockfish19);
+    if (![defaults objectForKey:kAutoEngineKey]) {
+        if ([defaults boolForKey:@"ChessAssist_UseMaia"]) return CAPAutoEngineMaia;
+        NSInteger godVal = [defaults integerForKey:kGodEngineKey];
+        return godVal == 2 ? CAPAutoEngineJB18 :
+            godVal == 1 ? CAPAutoEngineTriumviratus : CAPAutoEngineStockfish19;
+    }
     NSInteger value = [defaults integerForKey:kAutoEngineKey];
     return value >= CAPAutoEngineMaia && value <= CAPAutoEngineJB18 ?
         (CAPAutoEngine)value : CAPAutoEngineMaia;
@@ -1644,7 +1646,7 @@ static void CAPRememberMove(NSString *move, NSString *fen, CAPMoveSource source)
             cachedMaiaMove = [move copy]; cachedMaiaFEN = [fen copy];
         } else {
             cachedGodMove = [move copy]; cachedGodFEN = [fen copy];
-            cachedGodChoice = [[NSUserDefaults standardUserDefaults] integerForKey:kGodEngineKey] == 1 ? 1 : 0;
+            cachedGodChoice = [[NSUserDefaults standardUserDefaults] integerForKey:kGodEngineKey];
         }
         CAPScheduleAutoPlay(move, fen, source);
     });
@@ -6025,9 +6027,13 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
     CAPAutoEngine selectedEngine = [defaults boolForKey:kAutoPlayKey] &&
         CAPSelectedAutoEngine() != CAPAutoEngineMaia ?
         CAPSelectedAutoEngine() : CAPAutoEngineStockfish19;
+    NSInteger godVal = [defaults integerForKey:kGodEngineKey];
+    if (!([defaults boolForKey:kAutoPlayKey] && CAPSelectedAutoEngine() != CAPAutoEngineMaia)) {
+        if (godVal == 2) selectedEngine = CAPAutoEngineJB18;
+        else if (godVal == 1) selectedEngine = CAPAutoEngineTriumviratus;
+    }
     BOOL useJB18 = selectedEngine == CAPAutoEngineJB18;
-    BOOL useTriumviratus = selectedEngine == CAPAutoEngineTriumviratus ||
-        [defaults integerForKey:kGodEngineKey] == 1;
+    BOOL useTriumviratus = selectedEngine == CAPAutoEngineTriumviratus;
     if (!useJB18 &&
         access(useTriumviratus ? kTriumviratusPath : kStockfish19Path, X_OK) != 0 &&
         access(kStockfish19Path, X_OK) != 0) {
@@ -6099,12 +6105,19 @@ static UISegmentedControl *CAPFindSegment(UIView *view) {
 static void CAPSyncEngineChoiceUI(id panel) {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     CAPAutoEngine selected = CAPSelectedAutoEngine();
-    if (selected != CAPAutoEngineMaia)
-        [defaults setInteger:selected == CAPAutoEngineTriumviratus ? 1 : 0 forKey:kGodEngineKey];
+    if (selected != CAPAutoEngineMaia) {
+        NSInteger godIdx = selected == CAPAutoEngineJB18 ? 2 :
+            selected == CAPAutoEngineTriumviratus ? 1 : 0;
+        [defaults setInteger:godIdx forKey:kGodEngineKey];
+    }
     if (![panel isKindOfClass:UIView.class]) return;
     UIView *godRow = objc_getAssociatedObject(panel, &kGodEngineRowKey);
     UISegmentedControl *god = godRow ? CAPFindSegment(godRow) : nil;
-    if (god) god.selectedSegmentIndex = selected == CAPAutoEngineTriumviratus ? 1 : 0;
+    if (god) {
+        NSInteger godIdx = selected == CAPAutoEngineJB18 ? 2 :
+            selected == CAPAutoEngineTriumviratus ? 1 : 0;
+        god.selectedSegmentIndex = godIdx;
+    }
     UIView *autoRow = objc_getAssociatedObject(panel, &kAutoEngineRowKey);
     UISegmentedControl *autoChoice = autoRow ? CAPFindSegment(autoRow) : nil;
     if (autoChoice) autoChoice.selectedSegmentIndex = selected;
@@ -6236,8 +6249,9 @@ static void CAPInsertGodEngine(id panel) {
     }
     if (!stack || ![panel respondsToSelector:@selector(rowTitle:control:)]) return;
     UISegmentedControl *choice = [[UISegmentedControl alloc]
-        initWithItems:@[@"Stockfish 19", @"Triumviratus"]];
-    choice.selectedSegmentIndex = [[NSUserDefaults standardUserDefaults] integerForKey:kGodEngineKey] == 1 ? 1 : 0;
+        initWithItems:@[@"Stockfish 19", @"Triumviratus", @"JB-18"]];
+    NSInteger godVal = [[NSUserDefaults standardUserDefaults] integerForKey:kGodEngineKey];
+    choice.selectedSegmentIndex = godVal == 2 ? 2 : godVal == 1 ? 1 : 0;
     [choice addTarget:panel action:@selector(cap_godEngineChanged:)
        forControlEvents:UIControlEventValueChanged];
     if ([panel respondsToSelector:@selector(styleSeg:)])
@@ -6489,9 +6503,10 @@ static void CAPInstallDumpGesture(id panel) {
 - (void)swMaia:(UISwitch *)sender {
     %orig;
     if ([[NSUserDefaults standardUserDefaults] boolForKey:kAutoPlayKey]) {
+        NSInteger godVal = [[NSUserDefaults standardUserDefaults] integerForKey:kGodEngineKey];
         CAPAutoEngine selected = sender.on ? CAPAutoEngineMaia :
-            ([[NSUserDefaults standardUserDefaults] integerForKey:kGodEngineKey] == 1 ?
-             CAPAutoEngineTriumviratus : CAPAutoEngineStockfish19);
+            (godVal == 2 ? CAPAutoEngineJB18 :
+             godVal == 1 ? CAPAutoEngineTriumviratus : CAPAutoEngineStockfish19);
         [[NSUserDefaults standardUserDefaults] setInteger:selected forKey:kAutoEngineKey];
         CAPSyncEngineChoiceUI(self);
         ++autoPlayGeneration;
@@ -6502,12 +6517,12 @@ static void CAPInstallDumpGesture(id panel) {
 }
 %new
 - (void)cap_godEngineChanged:(UISegmentedControl *)sender {
-    [[NSUserDefaults standardUserDefaults] setInteger:(sender.selectedSegmentIndex == 1 ? 1 : 0)
+    [[NSUserDefaults standardUserDefaults] setInteger:sender.selectedSegmentIndex
                                                forKey:kGodEngineKey];
     if ([[NSUserDefaults standardUserDefaults] boolForKey:kAutoPlayKey]) {
-        [[NSUserDefaults standardUserDefaults] setInteger:
-            (sender.selectedSegmentIndex == 1 ? CAPAutoEngineTriumviratus : CAPAutoEngineStockfish19)
-                                              forKey:kAutoEngineKey];
+        CAPAutoEngine eng = sender.selectedSegmentIndex == 2 ? CAPAutoEngineJB18 :
+            sender.selectedSegmentIndex == 1 ? CAPAutoEngineTriumviratus : CAPAutoEngineStockfish19;
+        [[NSUserDefaults standardUserDefaults] setInteger:eng forKey:kAutoEngineKey];
         CAPSyncEngineChoiceUI(self);
     }
     ++autoPlayGeneration;

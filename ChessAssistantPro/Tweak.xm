@@ -5128,6 +5128,468 @@ static std::string JB18FenToEPD(const char *fen) {
     return s;
 }
 
+// ===========================================================================
+// JB-18 D-34..D-46: Jerich Gambit, Brain, Personality, Learning Memory
+// Ported from jerichbrylle18.py, jb18_brain.py, jb18_book.py
+// ===========================================================================
+
+// ---- Jerich Gambit (D-38): 143 signature opening positions ----
+static std::string JB18GambitLookup(const char *fen) {
+    static const struct { const char *epd; const char *uci; } G[] = {
+        {"2kr1b1r/ppp2ppp/2n1b3/q5N1/3p4/5N2/PPP2PPP/R1BQR1K1 w - -", "g5e6"},
+        {"2kr1b1r/ppp3pp/2n1p3/q7/3p4/5N2/PPP2PPP/R1BQR1K1 w - -", "e1e6"},
+        {"r1b1k1nr/pppp1ppp/2n2q2/b7/2B1P3/1Qp2N2/P4PPP/RNB2RK1 w kq -", "e4e5"},
+        {"r1b1k1nr/pppp1ppp/2n3q1/b3P3/2B5/1Qp2N2/P4PPP/RNB2RK1 w kq -", "b1c3"},
+        {"r1b1k1nr/pppq1ppp/2np4/b3p3/2BPP3/1QP2N2/P4PPP/RNB1K2R w KQkq -", "d4e5"},
+        {"r1b1kb1r/ppp2ppp/2n5/3q4/3pn3/2N2N2/PPP2PPP/R1BQR1K1 b kq -", "d5a5"},
+        {"r1b1kb1r/ppp2ppp/2n5/3q4/3pn3/5N2/PPP2PPP/RNBQR1K1 w kq -", "b1c3"},
+        {"r1b1kb1r/ppp2ppp/2n5/q7/3pN3/5N2/PPP2PPP/R1BQR1K1 b kq -", "c8e6"},
+        {"r1b1kb1r/ppp2ppp/2n5/q7/3pn3/2N2N2/PPP2PPP/R1BQR1K1 w kq -", "c3e4"},
+        {"r1b1kbnr/pp2pppp/2n5/3q4/3P4/8/PP3PPP/RNBQKBNR w KQkq -", "g1f3"},
+        {"r1bq1rk1/pp2bppp/2np1n2/4p3/2B1P3/2N2N1P/PP2QPP1/R1BR2K1 w - -", "c1e3"},
+        {"r1bq1rk1/ppp1bppp/2np1n2/4p3/P1B1P3/3P1N2/1PP2PPP/RNBQR1K1 b - -", "c6a5"},
+        {"r1bq1rk1/ppp1bppp/3p1n2/n3p3/P3P3/3P1N2/BPP2PPP/RNBQR1K1 b - -", "c7c5"},
+        {"r1bq1rk1/ppppbppp/2n2n2/4p3/2B1P3/3P1N2/PPP2PPP/RNBQR1K1 b - -", "d7d6"},
+        {"r1bqk1nr/1ppp1ppp/1b6/pP2p3/P1B1P3/2P5/3P1PPP/RNBQK2R w KQkq -", "d2d4"},
+        {"r1bqk1nr/1ppp1ppp/1b6/pP2p3/P1BnP3/5N2/2PP1PPP/RNBQK2R w KQkq -", "f3d4"},
+        {"r1bqk1nr/1ppp1ppp/1bn5/p3p3/PPB1P3/5N2/2PP1PPP/RNBQK2R w KQkq -", "b4b5"},
+        {"r1bqk1nr/1ppp1ppp/8/pP2p3/P1BbP3/8/2PP1PPP/RNBQK2R w KQkq -", "c2c3"},
+        {"r1bqk1nr/ppp2ppp/1bnp4/8/2BPP3/5N2/P4PPP/RNBQ1RK1 w kq -", "b1c3"},
+        {"r1bqk1nr/ppp2ppp/2np4/2b5/2BpP3/2P2N2/P4PPP/RNBQ1RK1 w kq -", "c3d4"},
+        {"r1bqk1nr/ppp2ppp/2np4/b3p3/2BPP3/2P2N2/P4PPP/RNBQK2R w KQkq -", "d1b3"},
+        {"r1bqk1nr/pppp1ppp/1bn5/4p3/1PB1P3/5N2/P1PP1PPP/RNBQK2R w KQkq -", "a2a4"},
+        {"r1bqk1nr/pppp1ppp/2n5/2b1p3/2B1P3/2P2N2/P2P1PPP/RNBQK2R w KQkq -", "d2d4"},
+        {"r1bqk1nr/pppp1ppp/2n5/2b1p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq -", "b2b4"},
+        {"r1bqk1nr/pppp1ppp/2n5/2b5/2BpP3/2P2N2/P4PPP/RNBQK2R w KQkq -", "e1g1"},
+        {"r1bqk1nr/pppp1ppp/2n5/4p3/1bB1P3/5N2/P1PP1PPP/RNBQK2R w KQkq -", "c2c3"},
+        {"r1bqk1nr/pppp1ppp/2n5/b3p3/2B1P3/2P2N2/P2P1PPP/RNBQK2R w KQkq -", "d2d4"},
+        {"r1bqk1nr/pppp1ppp/2n5/b7/2B1P3/2p2N2/P4PPP/RNBQ1RK1 w kq -", "d1b3"},
+        {"r1bqk1nr/pppp1ppp/2n5/b7/2BpP3/2P2N2/P4PPP/RNBQK2R w KQkq -", "e1g1"},
+        {"r1bqk1nr/ppppbppp/2n5/4p3/2B1P3/2P2N2/P2P1PPP/RNBQK2R w KQkq -", "d2d4"},
+        {"r1bqk1nr/ppppbppp/8/n3p3/2BPP3/2P2N2/P4PPP/RNBQK2R w KQkq -", "c4e2"},
+        {"r1bqk1nr/ppppbppp/8/n7/3pP3/2P2N2/P3BPPP/RNBQK2R w KQkq -", "d1d4"},
+        {"r1bqk2r/1ppp1ppp/pbn2n2/4p3/PPB1P3/2N2N2/2PP1PPP/R1BQK2R w KQkq -", "c3d5"},
+        {"r1bqk2r/p4pp1/2pb1n1p/n3N3/3Pp3/8/PPP1BPPP/RNBQK2R b KQkq d3", "e4d3"},
+        {"r1bqk2r/p4pp1/2pb1n1p/n7/8/3N4/PPP1BPPP/RNBQK2R b KQkq -", "d8c7"},
+        {"r1bqk2r/pp2bppp/2np1n2/4p3/2B1P3/2N2N2/PP2QPPP/R1BR2K1 w kq -", "h2h3"},
+        {"r1bqk2r/pp2bppp/2nppn2/8/2B1P3/2N2N2/PP2QPPP/R1B2RK1 w kq -", "f1d1"},
+        {"r1bqk2r/ppp1nppp/2n5/b2p4/2BPP3/5N2/P4PPP/RNBQ1RK1 w kq -", "e4d5"},
+        {"r1bqk2r/ppp2ppp/2n2P2/2b5/2pp4/5N2/PPP2PPP/RNBQ1RK1 w kq -", "f1e1"},
+        {"r1bqk2r/ppp2ppp/2n2n2/2bpP3/2Bp4/5N2/PPP2PPP/RNBQ1RK1 w kq d6", "e5f6"},
+        {"r1bqk2r/ppp2ppp/2n5/b2n4/2BP4/5N2/P4PPP/RNBQ1RK1 w kq -", "c1a3"},
+        {"r1bqk2r/pppp1ppp/2n2n2/2b5/2BpP3/5N2/PPP2PPP/RNBQ1RK1 w kq -", "e4e5"},
+        {"r1bqk2r/ppppbppp/2n2n2/4p3/2B1P3/3P1N2/PPP2PPP/RNBQ1RK1 b kq -", "e8g8"},
+        {"r1bqk2r/ppppnppp/2n5/b7/2BpP3/2P2N2/P4PPP/RNBQ1RK1 w kq -", "c3d4"},
+        {"r1bqkb1r/1p1pnpp1/p1n1p2p/6B1/2B1P3/2N2N2/PP3PPP/R2Q1RK1 w kq -", "g5e3"},
+        {"r1bqkb1r/1p1pnppp/p1n1p3/8/2B1P3/2N2N2/PP3PPP/R1BQ1RK1 w kq -", "c1g5"},
+        {"r1bqkb1r/p4pp1/2p2n1p/n3N3/4p3/8/PPPPBPPP/RNBQK2R b KQkq -", "f8d6"},
+        {"r1bqkb1r/p4pp1/2p2n1p/n3p3/8/5N2/PPPPBPPP/RNBQK2R b KQkq -", "e5e4"},
+        {"r1bqkb1r/p4ppp/2p2n2/n3p1N1/8/8/PPPPBPPP/RNBQK2R b KQkq -", "h7h6"},
+        {"r1bqkb1r/pp2pppp/1nnp4/4P3/2BP4/5N2/PP3PPP/RNBQK2R w KQkq -", "c4b5"},
+        {"r1bqkb1r/pp2pppp/2np4/3nP3/3P4/5N2/PP3PPP/RNBQKB1R w KQkq -", "f1c4"},
+        {"r1bqkb1r/pp3ppp/2P2n2/nB2p1N1/8/8/PPPP1PPP/RNBQK2R b KQkq -", "b7c6"},
+        {"r1bqkb1r/pp3ppp/2nppn2/8/2B1P3/2N2N2/PP3PPP/R1BQ1RK1 w kq -", "d1e2"},
+        {"r1bqkb1r/ppp2pp1/5n1p/3P4/2P1p3/5N2/PPP1QPPP/RNB1K2R b KQkq -", "f8c5"},
+        {"r1bqkb1r/ppp2pp1/5n1p/n2P4/2B1p3/3P1N2/PPP1QPPP/RNB1K2R b KQkq -", "a5c4"},
+        {"r1bqkb1r/ppp2pp1/5n1p/n2Pp3/2B5/3P1N2/PPP2PPP/RNBQK2R b KQkq -", "e5e4"},
+        {"r1bqkb1r/ppp2ppp/2n2n2/1B1pP3/3p4/5N2/PPP2PPP/RNBQK2R b KQkq -", "f6e4"},
+        {"r1bqkb1r/ppp2ppp/2n2n2/3Pp1N1/2B5/8/PPPP1PPP/RNBQK2R b KQkq -", "c6a5"},
+        {"r1bqkb1r/ppp2ppp/2n5/1B1pP3/3Nn3/8/PPP2PPP/RNBQK2R b KQkq -", "c8d7"},
+        {"r1bqkb1r/ppp2ppp/2n5/3B4/3pn3/5N2/PPP2PPP/RNBQR1K1 b kq -", "d8d5"},
+        {"r1bqkb1r/ppp2ppp/2n5/3p4/2Bpn3/5N2/PPP2PPP/RNBQR1K1 w kq -", "c4d5"},
+        {"r1bqkb1r/ppp2ppp/2n5/3pP3/2B1n3/5N2/PPP2PPP/RNBQK2R w KQkq d6", "c4d5"},
+        {"r1bqkb1r/ppp2ppp/2np1n2/4p3/2BPP3/5N2/PPP2PPP/RNBQK2R w KQkq -", "d4e5"},
+        {"r1bqkb1r/ppp2ppp/3p1n2/4n3/2B1P3/5N2/PPP2PPP/RNBQK2R w KQkq -", "f3e5"},
+        {"r1bqkb1r/ppp2ppp/5n2/4p3/2B1P3/8/PPP2PPP/RNBQK2R w KQkq -", "c4f7"},
+        {"r1bqkb1r/ppp2ppp/5n2/n2Pp1N1/2B5/3P4/PPP2PPP/RNBQK2R b KQkq -", "h7h6"},
+        {"r1bqkb1r/ppp2ppp/5n2/nB1Pp1N1/8/8/PPPP1PPP/RNBQK2R b KQkq -", "c7c6"},
+        {"r1bqkb1r/pppp1ppp/2n2n2/4P3/2Bp4/5N2/PPP2PPP/RNBQK2R b KQkq -", "d7d5"},
+        {"r1bqkb1r/pppp1ppp/2n2n2/4p1N1/2B1P3/8/PPPP1PPP/RNBQK2R b KQkq -", "d7d5"},
+        {"r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/3P1N2/PPP2PPP/RNBQK2R b KQkq -", "f8e7"},
+        {"r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq -", "d2d4"},
+        {"r1bqkb1r/pppp1ppp/2n2n2/4p3/2BPP3/5N2/PPP2PPP/RNBQK2R b KQkq -", "e5d4"},
+        {"r1bqkb1r/pppp1ppp/2n2n2/8/2BpP3/5N2/PPP2PPP/RNBQ1RK1 b kq -", "f6e4"},
+        {"r1bqkb1r/pppp1ppp/2n2n2/8/2BpP3/5N2/PPP2PPP/RNBQK2R w KQkq -", "e1g1"},
+        {"r1bqkb1r/pppp1ppp/2n5/4p3/2BPn3/5N2/PPP2PPP/RNBQK2R w KQkq -", "d4e5"},
+        {"r1bqkb1r/pppp1ppp/2n5/8/2Bpn3/5N2/PPP2PPP/RNBQ1RK1 w kq -", "f1e1"},
+        {"r1bqkb1r/pppp1ppp/2n5/8/2Bpn3/5N2/PPP2PPP/RNBQR1K1 b kq -", "d7d5"},
+        {"r1bqkbnr/1p1p1ppp/p1n1p3/8/2B1P3/2N2N2/PP3PPP/R1BQK2R w KQkq -", "e1g1"},
+        {"r1bqkbnr/pp1p1ppp/2n1p3/8/4P3/2N2N2/PP3PPP/R1BQKB1R w KQkq -", "f1c4"},
+        {"r1bqkbnr/pp1ppppp/2n5/8/4P3/2N5/PP3PPP/R1BQKBNR w KQkq -", "g1f3"},
+        {"r1bqkbnr/pp2pppp/2np4/8/4P3/2N2N2/PP3PPP/R1BQKB1R w KQkq -", "f1c4"},
+        {"r1bqkbnr/pp3ppp/2npp3/8/2B1P3/2N2N2/PP3PPP/R1BQK2R w KQkq -", "e1g1"},
+        {"r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R b KQkq -", "g8f6"},
+        {"r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq -", "f1c4"},
+        {"r2qk2r/ppp2ppp/2n1bP2/2b5/2pp4/5N2/PPP2PPP/RNBQR1K1 w kq -", "f3g5"},
+        {"r3k2r/ppp2ppp/2n1bP2/2b2qN1/2pp4/2N5/PPP2PPP/R1BQR1K1 w kq -", "c3e4"},
+        {"r3k2r/ppp2ppp/2n1bP2/2bq2N1/2pp4/8/PPP2PPP/RNBQR1K1 w kq -", "b1c3"},
+        {"r3kb1r/ppp2ppp/2n1b3/q7/3pN3/5N2/PPP2PPP/R1BQR1K1 w kq -", "e4g5"},
+        {"r3kbnr/pp2pppp/2n5/3q4/3P2b1/5N2/PP3PPP/RNBQKB1R w KQkq -", "b1c3"},
+        {"r3kbnr/pp2pppp/2n5/q7/3P2b1/2N2N2/PP3PPP/R1BQKB1R w KQkq -", "d4d5"},
+        {"rn1q1rk1/4ppbp/3p1np1/2pP4/4P3/2N2NP1/PP3PKP/R1BQ3R b - -", "b8d7"},
+        {"rn1qk2r/4ppbp/3p1np1/2pP4/4P3/2N2NP1/PP3P1P/R1BQ1K1R b kq -", "e8g8"},
+        {"rn1qkb1r/3ppp1p/5np1/2pP4/4P3/2N5/PP3PPP/R1BQ1KNR b kq -", "d7d6"},
+        {"rn1qkb1r/3ppp1p/b4np1/2pP4/4P3/2N5/PP3PPP/R1BQKBNR b KQkq -", "a6f1"},
+        {"rn1qkb1r/4pp1p/3p1np1/2pP4/4P3/2N2N2/PP3PPP/R1BQ1K1R b kq -", "f8g7"},
+        {"rn1qkb1r/pb1p1ppp/5p2/1ppP4/4P3/5N2/PPP2PPP/RN1QKB1R b KQkq -", "a7a6"},
+        {"rn1qkb1r/pb1ppppp/5B2/1ppP4/8/5N2/PPP1PPPP/RN1QKB1R b KQkq -", "e7f6"},
+        {"rnb1kb1r/3ppppp/pq3n2/2pP4/8/2N5/PP2PPPP/R1BQKBNR b KQkq -", "d7d6"},
+        {"rnb1kb1r/4pp1p/pq1p1np1/2pP4/4P3/2N2N2/PP3PPP/R1BQKB1R b KQkq -", "f8g7"},
+        {"rnb1kb1r/4pppp/pq1p1n2/2pP4/4P3/2N5/PP3PPP/R1BQKBNR b KQkq -", "g7g6"},
+        {"rnb1kbnr/pp2pppp/8/3q4/3p4/2P5/PP3PPP/RNBQKBNR w KQkq -", "c3d4"},
+        {"rnbq1rk1/3pppbp/P4np1/2pP4/4P3/2N2N2/PP3PPP/R1BQKB1R b KQ -", "d7d6"},
+        {"rnbqk2r/3pppbp/P4np1/2pP4/8/2N2N2/PP2PPPP/R1BQKB1R b KQkq -", "e8g8"},
+        {"rnbqk2r/3pppbp/p4np1/1PpP4/P7/2N1P3/1P3PPP/R1BQKBNR b KQkq -", "e8g8"},
+        {"rnbqk2r/pp1pppbp/5np1/2p5/2PP4/2N1PN2/PP3PPP/R1BQKB1R b KQkq -", "e8g8"},
+        {"rnbqkb1r/3ppp1p/P4np1/2pP4/8/2N5/PP2PPPP/R1BQKBNR b KQkq -", "c8a6"},
+        {"rnbqkb1r/3ppp1p/P4np1/2pP4/8/5N2/PP2PPPP/RNBQKB1R b KQkq -", "f8g7"},
+        {"rnbqkb1r/3ppp1p/p4np1/1PpP4/8/2N1P3/PP3PPP/R1BQKBNR b KQkq -", "f8g7"},
+        {"rnbqkb1r/3ppppp/P4n2/2pP4/8/8/PP2PPPP/RNBQKBNR b KQkq -", "g7g6"},
+        {"rnbqkb1r/3ppppp/p4n2/1PpP4/8/4P3/PP3PPP/RNBQKBNR b KQkq -", "g7g6"},
+        {"rnbqkb1r/3ppppp/pP3n2/2pP4/8/8/PP2PPPP/RNBQKBNR b KQkq -", "d8b6"},
+        {"rnbqkb1r/p2ppp1p/5np1/1PpP4/8/5N2/PP2PPPP/RNBQKB1R b KQkq -", "a7a6"},
+        {"rnbqkb1r/p2ppppp/5n2/1PpP4/8/8/PP2PPPP/RNBQKBNR b KQkq -", "a7a6"},
+        {"rnbqkb1r/p2ppppp/5n2/1ppP2B1/8/5N2/PPP1PPPP/RN1QKB1R b KQkq -", "c8b7"},
+        {"rnbqkb1r/p2ppppp/5n2/1ppP4/2P5/5N2/PP2PPPP/RNBQKB1R b KQkq -", "g7g6"},
+        {"rnbqkb1r/pp1p1ppp/5n2/1N2p3/2P5/8/PP2PPPP/RNBQKB1R b KQkq -", "d7d5"},
+        {"rnbqkb1r/pp1ppp1p/5np1/2p5/2PP4/2N1PN2/PP3PPP/R1BQKB1R b KQkq -", "f8g7"},
+        {"rnbqkb1r/pp1ppppp/5n2/2p5/2P5/2N3P1/PP1PPP1P/R1BQKBNR b KQkq -", "d7d5"},
+        {"rnbqkb1r/pp1ppppp/5n2/2p5/2PP4/4P3/PP3PPP/RNBQKBNR b KQkq -", "g7g6"},
+        {"rnbqkb1r/pp1ppppp/5n2/2p5/2PP4/5N2/PP2PPPP/RNBQKB1R b KQkq -", "c5d4"},
+        {"rnbqkb1r/pp1ppppp/5n2/2pP4/2P5/8/PP2PPPP/RNBQKBNR b KQkq -", "b7b5"},
+        {"rnbqkb1r/pp1ppppp/5n2/2pP4/8/5N2/PPP1PPPP/RNBQKB1R b KQkq -", "b7b5"},
+        {"rnbqkb1r/pp1ppppp/5n2/8/2PN4/8/PP2PPPP/RNBQKB1R b KQkq -", "e7e5"},
+        {"rnbqkb1r/pp1ppppp/5n2/8/3pP3/2P5/PP3PPP/RNBQKBNR w KQkq -", "e4e5"},
+        {"rnbqkb1r/pp1ppppp/8/3nP3/3p4/2P5/PP3PPP/RNBQKBNR w KQkq -", "c3d4"},
+        {"rnbqkb1r/pp2pppp/3p4/3nP3/3P4/8/PP3PPP/RNBQKBNR w KQkq -", "g1f3"},
+        {"rnbqkb1r/pp2pppp/5n2/2pP4/8/2N3P1/PP1PPP1P/R1BQKBNR b KQkq -", "f6d5"},
+        {"rnbqkb1r/pp3ppp/5n2/1N1Pp3/8/8/PP2PPPP/RNBQKB1R b KQkq -", "f8c5"},
+        {"rnbqkb1r/pppppppp/5n2/8/2P5/2N5/PP1PPPPP/R1BQKBNR b KQkq -", "c7c5"},
+        {"rnbqkb1r/pppppppp/5n2/8/2PP4/8/PP2PPPP/RNBQKBNR b KQkq -", "c7c5"},
+        {"rnbqkb1r/pppppppp/5n2/8/3P4/5N2/PPP1PPPP/RNBQKB1R b KQkq -", "c7c5"},
+        {"rnbqkbnr/pp1p1ppp/4p3/8/4P3/2N5/PP3PPP/R1BQKBNR w KQkq -", "g1f3"},
+        {"rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq -", "d2d4"},
+        {"rnbqkbnr/pp1ppppp/8/8/3pP3/8/PPP2PPP/RNBQKBNR w KQkq -", "c2c3"},
+        {"rnbqkbnr/pp1ppppp/8/8/4P3/2p5/PP3PPP/RNBQKBNR w KQkq -", "b1c3"},
+        {"rnbqkbnr/pp2pppp/8/3p4/3pP3/2P5/PP3PPP/RNBQKBNR w KQkq -", "e4d5"},
+        {"rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq -", "b8c6"},
+        {"rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq -", "g1f3"},
+        {"rnbqkbnr/pppppppp/8/8/2P5/8/PP1PPPPP/RNBQKBNR b KQkq -", "g8f6"},
+        {"rnbqkbnr/pppppppp/8/8/3P4/8/PPP1PPPP/RNBQKBNR b KQkq -", "g8f6"},
+        {"rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq -", "e7e5"},
+        {"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq -", "e2e4"},
+    };
+    static const int N = sizeof(G) / sizeof(G[0]);
+    std::string epd = JB18FenToEPD(fen);
+    for (int i = 0; i < N; i++)
+        if (epd == G[i].epd) return G[i].uci;
+    return "";
+}
+
+// ---- Brain (D-46): feelings, plan, fatigue, ego, inspiration ----
+
+struct JB18Brain {
+    double confidence, frustration, fear, excitement, lastEval;
+    int plan, planSince, inspiration, moveCount;
+    double inspTilt[7], inspRisk;
+    double oppAggression, oppGreed, frustCarry;
+    BOOL playGambit;
+};
+static JB18Brain jb18Brain = {0,0,0,0,0, 6,0,-1,0, {0},0, 0.3,0.3,0, NO};
+
+static int JB18KingZoneAttacks(const JB18Board &b, int kingSide) {
+    int kSq = b.kSq[kingSide == 1 ? 1 : 0];
+    if (kSq < 0) return 0;
+    int cnt = 0, opp = -kingSide;
+    for (int dx = -1; dx <= 1; dx++) for (int dy = -1; dy <= 1; dy++) {
+        int f = (kSq & 7) + dx, r = (kSq >> 3) + dy;
+        if (f >= 0 && f < 8 && r >= 0 && r < 8 && JB18SqAttackedBy(b, r * 8 + f, opp)) cnt++;
+    }
+    return cnt;
+}
+
+static double JB18BrainAmplitude(int elo) {
+    return 1.0 - 0.75 * fmax(0.0, fmin(1.0, (elo - 400) / 2400.0));
+}
+
+static void JB18BrainNewGame(void) {
+    double carry = jb18Brain.frustCarry;
+    jb18Brain.confidence = jb18Brain.fear = jb18Brain.excitement = jb18Brain.lastEval = 0;
+    jb18Brain.frustration = 0.5 * carry * 0.2;
+    jb18Brain.plan = 6; jb18Brain.planSince = 0; jb18Brain.moveCount = 0;
+    jb18Brain.playGambit = arc4random_uniform(100) < 75;
+    jb18Brain.inspiration = -1;
+    memset(jb18Brain.inspTilt, 0, sizeof(jb18Brain.inspTilt));
+    jb18Brain.inspRisk = 0;
+    if (arc4random_uniform(100) < 80) {
+        jb18Brain.inspiration = arc4random_uniform(7);
+        static const double IT[7][7] = {
+            { 0.08,-0.05, 0.10,-0.03, 0.15, 0.05, 0.20},
+            { 0.00, 0.00, 0.12,-0.05, 0.25, 0.10, 0.15},
+            {-0.03, 0.05, 0.08,-0.02, 0.18, 0.08, 0.12},
+            { 0.02, 0.03, 0.15, 0.05, 0.20, 0.03, 0.10},
+            { 0.10,-0.02, 0.08,-0.08, 0.12, 0.00, 0.18},
+            { 0.06, 0.10, 0.12, 0.15,-0.05, 0.08,-0.03},
+            { 0.04, 0.12, 0.05, 0.10,-0.02, 0.06, 0.00},
+        };
+        static const double IR[7] = {0.15, 0.25, 0.20, 0.18, 0.10, -0.10, -0.05};
+        for (int i = 0; i < 7; i++) jb18Brain.inspTilt[i] = IT[jb18Brain.inspiration][i];
+        jb18Brain.inspRisk = IR[jb18Brain.inspiration];
+    }
+    jb18Brain.oppAggression = 0.8 * jb18Brain.oppAggression + 0.2 * 0.3;
+    jb18Brain.oppGreed = 0.8 * jb18Brain.oppGreed + 0.2 * 0.3;
+    static const char *M[] = {"Morphy","Tal","Alekhine","Kasparov","Fischer","Carlsen","Caruana"};
+    NSLog(@"[JB-18] Brain: gambit=%s, inspiration=%s",
+          jb18Brain.playGambit?"yes":"no", jb18Brain.inspiration>=0?M[jb18Brain.inspiration]:"none");
+}
+
+static void JB18BrainFeel(const JB18Board &b, int side, double vNow) {
+    double prev = jb18Brain.moveCount > 0 ? jb18Brain.lastEval : vNow;
+    double drop = prev - vNow;
+    jb18Brain.frustration *= 0.55;
+    if (drop >= 120 && fabs(prev) < 2000)
+        jb18Brain.frustration = fmin(1.0, jb18Brain.frustration + fmin(1.0, drop / 400.0));
+    int danger = JB18KingZoneAttacks(b, side);
+    jb18Brain.fear = 0.6 * jb18Brain.fear + 0.4 * fmin(1.0, fmax(0.0, (danger - 2) / 5.0));
+    int myAttack = JB18KingZoneAttacks(b, -side);
+    double rising = vNow - prev;
+    jb18Brain.excitement = 0.6 * jb18Brain.excitement
+        + 0.4 * fmin(1.0, fmax(0.0, (myAttack - 2) / 5.0 + fmax(0, rising) / 300.0));
+    jb18Brain.confidence = 0.7 * jb18Brain.confidence + 0.3 * tanh(vNow / 300.0);
+    jb18Brain.lastEval = vNow;
+    jb18Brain.frustCarry = jb18Brain.frustration;
+    jb18Brain.moveCount++;
+}
+
+static void JB18BrainUpdatePlan(const JB18Board &b, int side, double v, int ply) {
+    if (jb18Brain.plan < 6 && ply - jb18Brain.planSince < 14
+        && fabs(v - jb18Brain.lastEval) < 150) return;
+    int npm = 0;
+    for (int s = 0; s < 64; s++) {
+        int pt = b.sq[s] < 0 ? -b.sq[s] : b.sq[s];
+        if (pt >= 2 && pt <= 5) npm += JB18_PVAL[pt];
+    }
+    int oppK = b.kSq[(-side + 1) / 2];
+    BOOL hasPasser = NO;
+    for (int s = 0; s < 64 && !hasPasser; s++) {
+        int p = b.sq[s]; if (!p) continue;
+        int pSide = p > 0 ? 1 : (p < 0 ? -1 : 0);
+        int pt = p < 0 ? -p : p;
+        if (pt != 1 || pSide != side) continue;
+        int r = s >> 3, f = s & 7;
+        int adv = side == 1 ? r : (7 - r);
+        if (adv < 3) continue;
+        BOOL passed = YES;
+        for (int df = -1; df <= 1 && passed; df++) {
+            int pf = f + df; if (pf < 0 || pf >= 8) continue;
+            if (side == 1) { for (int pr = r+1; pr < 8 && passed; pr++) if (b.sq[pr*8+pf] == -1) passed = NO; }
+            else           { for (int pr = r-1; pr >= 0 && passed; pr--) if (b.sq[pr*8+pf] == 1) passed = NO; }
+        }
+        if (passed) hasPasser = YES;
+    }
+    int plan;
+    if (npm <= 14)              plan = hasPasser ? 2 : 3;
+    else if (v >= 180)          plan = 4;
+    else if (v <= -150)         plan = 5;
+    else if (oppK >= 0) { int kf = oppK & 7; plan = kf >= 5 ? 0 : (kf <= 2 ? 1 : 6); }
+    else                        plan = 6;
+    if (plan != jb18Brain.plan) jb18Brain.planSince = ply;
+    jb18Brain.plan = plan;
+}
+
+static double JB18BrainRisk(int elo) {
+    double A = JB18BrainAmplitude(elo);
+    double r = 0.6 * jb18Brain.excitement + 0.5 * jb18Brain.frustration - 0.6 * jb18Brain.fear
+        + 0.35 * (0.5 - jb18Brain.oppAggression) - 0.25 * fmax(0.0, jb18Brain.oppAggression - 0.5) * 2;
+    if (jb18Brain.inspiration >= 0) r += jb18Brain.inspRisk;
+    return fmax(-1.0, fmin(1.0, A * r + (1 - A) * 0.3 * r));
+}
+
+static double JB18BrainTauMult(int elo) {
+    return 1.0 + JB18BrainAmplitude(elo) * 0.6 * jb18Brain.frustration;
+}
+
+static double JB18BrainBlinkMult(int elo, int ply) {
+    double A = JB18BrainAmplitude(elo), fat = fmax(0.0, fmin(1.0, (ply - 80) / 120.0));
+    return fmax(0.7, fmin(2.5, 1.0 + A * (0.8 * jb18Brain.frustration + 0.5 * jb18Brain.fear + 0.6 * fat)));
+}
+
+static double JB18BrainPlanBonus(const JB18Board &b, int from, int to, int side, double vBest) {
+    int pt = b.sq[from] < 0 ? -b.sq[from] : b.sq[from];
+    int oppK = b.kSq[(-side + 1) / 2];
+    switch (jb18Brain.plan) {
+    case 0: case 1:
+        if (oppK < 0 || pt == 6) return 0;
+        { int d0 = abs((from&7)-(oppK&7))>abs((from>>3)-(oppK>>3))?abs((from&7)-(oppK&7)):abs((from>>3)-(oppK>>3));
+          int d1 = abs((to&7)-(oppK&7))>abs((to>>3)-(oppK>>3))?abs((to&7)-(oppK&7)):abs((to>>3)-(oppK>>3));
+          return d1 < d0 ? 1.0 : 0.0; }
+    case 2:
+        if (pt == 1) { int adv = side == 1 ? (from >> 3) : (7 - (from >> 3)); if (adv >= 3) return 1.0; }
+        if (pt == 4) return 0.6;
+        return 0;
+    case 3:
+        if (pt != 6) return 0;
+        { double d0 = abs(3.5-(from&7))+abs(3.5-(from>>3)), d1 = abs(3.5-(to&7))+abs(3.5-(to>>3));
+          return d1 < d0 ? 1.0 : 0.0; }
+    case 4:
+        { int capPt = 0;
+          if (b.sq[to] && (b.sq[to]>0?1:-1) == -side) capPt = b.sq[to]<0?-b.sq[to]:b.sq[to];
+          return (capPt >= 2 && JB18_PVAL[capPt] >= JB18_PVAL[pt]) ? 1.0 : 0.0; }
+    case 5:
+        { JB18Board af = JB18DoMove(b, from, to, 0);
+          int oK = b.kSq[(-side+1)/2];
+          BOOL chk = oK >= 0 && JB18SqAttackedBy(af, oK, side);
+          int cpt = 0; if (b.sq[to] && (b.sq[to]>0?1:-1)==-side) cpt = b.sq[to]<0?-b.sq[to]:b.sq[to];
+          return (chk || cpt) ? 0.6 : 0.0; }
+    case 6:
+        if (pt >= 2 && pt <= 4) {
+            int a0=0, a1=0; JB18Board af = JB18DoMove(b, from, to, 0);
+            for (int s=0;s<64;s++) { if (JB18PieceAttacks(b,from,pt,side,s)) a0++; if (JB18PieceAttacks(af,to,pt,side,s)) a1++; }
+            return a1 >= a0 + 3 ? 1.0 : 0.0;
+        }
+        return 0;
+    default: return 0;
+    }
+}
+
+static double JB18BrainDrawFeeling(double vBest) {
+    if (vBest >= -40) return -0.3;
+    if (vBest <= -150) return 0.3;
+    return 0;
+}
+
+// ---- Personality World Model: 7-term position scoring ----
+
+static const double JB18_PSCALE[7] = {1.7349, 2.0972, 0.2103, 0.4348, 2.8804, 0.2674, 0.1934};
+static const double JB18_BASES[3][7] = {
+    {0.26, 0.10, 0.10, 0.08, 0.22, 0.06, 0.18},
+    {0.16, 0.10, 0.28, 0.18, 0.10, 0.12, 0.06},
+    {0.10, 0.26, 0.10, 0.22, 0.10, 0.06, 0.16},
+};
+
+static double JB18PersonalityJ(const JB18Board &b, int from, int to, int promo, int side, double eval, int mood) {
+    int pt = b.sq[from] < 0 ? -b.sq[from] : b.sq[from];
+    int capPt = 0;
+    if (b.sq[to] && (b.sq[to] > 0 ? 1 : -1) == -side) capPt = b.sq[to] < 0 ? -b.sq[to] : b.sq[to];
+    if (pt == 1 && to == b.epSq) capPt = 1;
+    JB18Board af = JB18DoMove(b, from, to, promo);
+    int oppK = b.kSq[(-side + 1) / 2], myK = b.kSq[(side + 1) / 2];
+    BOOL chk = oppK >= 0 && JB18SqAttackedBy(af, oppK, side);
+    int myAtt = 0, opAtt = 0;
+    if (oppK >= 0) for (int dx=-1;dx<=1;dx++) for (int dy=-1;dy<=1;dy++) {
+        int f=(oppK&7)+dx, r=(oppK>>3)+dy;
+        if (f>=0&&f<8&&r>=0&&r<8&&JB18SqAttackedBy(af,r*8+f,side)) myAtt++;
+    }
+    if (myK >= 0) for (int dx=-1;dx<=1;dx++) for (int dy=-1;dy<=1;dy++) {
+        int f=(myK&7)+dx, r=(myK>>3)+dy;
+        if (f>=0&&f<8&&r>=0&&r<8&&JB18SqAttackedBy(af,r*8+f,-side)) opAtt++;
+    }
+    double cTo = JB18CentreDist(to), cFr = JB18CentreDist(from);
+    int dr = (to >> 3) - (from >> 3); if (side == -1) dr = -dr;
+    int back = side == 1 ? 0 : 7;
+    BOOL dev = (pt==2||pt==3) && (from>>3)==back;
+    BOOL castle = pt==6 && abs((to&7)-(from&7))==2;
+    BOOL quiet = !capPt && !chk;
+    double behind = eval < -100 ? fmin(1.0, (-eval - 100) / 300.0) : 0.0;
+    int pcs = 0; for (int s=0;s<64;s++) if (b.sq[s]) pcs++;
+    double cx = fmin(1.0, pcs / 28.0);
+    double raw[7];
+    raw[0] = (myAtt - opAtt) / 10.0;
+    raw[1] = (capPt ? (double)(JB18_PVAL[capPt] - JB18_PVAL[pt]) / 9.0 : 0) + (cTo - cFr) * 0.5;
+    raw[2] = quiet ? cx * 0.8 : 0;
+    raw[3] = (dr > 0 ? dr / 7.0 : 0) + (castle ? 0.5 : 0) + (dev ? 0.3 : 0);
+    raw[4] = myAtt / 4.0 + (capPt && !JB18SqAttackedBy(b, to, side) ? 0.5 : 0);
+    raw[5] = behind * ((chk ? 1.0 : 0.0) + (capPt ? 0.5 : 0.0));
+    raw[6] = (dev ? 0.5 : 0) + (dr > 0 ? dr / 14.0 : 0) + (chk ? 0.3 : 0);
+    double J = 0;
+    for (int i = 0; i < 7; i++) {
+        double hat = tanh(raw[i] / (2.0 * JB18_PSCALE[i]));
+        double w = JB18_BASES[mood][i] * (1.0 + (jb18Brain.inspiration >= 0 ? jb18Brain.inspTilt[i] : 0));
+        J += w * hat;
+    }
+    return J;
+}
+
+// ---- Learning Memory ----
+
+struct JB18Mem {
+    NSMutableDictionary *data;
+    NSMutableArray *gameRec;
+    NSString *path;
+    BOOL loaded;
+};
+static JB18Mem jb18Mem = {nil, nil, nil, NO};
+
+static void JB18MemLoad(void) {
+    if (jb18Mem.loaded) return;
+    jb18Mem.loaded = YES;
+    NSString *dir = [NSString stringWithUTF8String:kJB18DataDir];
+    jb18Mem.path = [dir stringByAppendingPathComponent:@"jb18_memory.json"];
+    NSData *d = [NSData dataWithContentsOfFile:jb18Mem.path];
+    if (d) {
+        NSDictionary *dict = [NSJSONSerialization JSONObjectWithData:d options:NSJSONReadingMutableContainers error:nil];
+        if ([dict isKindOfClass:[NSDictionary class]]) jb18Mem.data = [dict mutableCopy];
+    }
+    if (!jb18Mem.data)
+        jb18Mem.data = [@{@"games":@0, @"opening":[NSMutableDictionary new], @"lessons":[NSMutableDictionary new]} mutableCopy];
+    jb18Mem.gameRec = [NSMutableArray new];
+    NSLog(@"[JB-18] Memory: %@ games", jb18Mem.data[@"games"]);
+}
+
+static double JB18MemLessonPenalty(const char *fen, const char *uci) {
+    if (!jb18Mem.data) return 0;
+    NSString *key = [NSString stringWithUTF8String:JB18FenToEPD(fen).c_str()];
+    NSDictionary *les = jb18Mem.data[@"lessons"];
+    NSDictionary *pos = les[key];
+    if (!pos) return 0;
+    NSNumber *p = pos[[NSString stringWithUTF8String:uci]];
+    return p ? [p doubleValue] : 0;
+}
+
+static void JB18MemRecord(const char *fen, const char *uci, double eval, int ply) {
+    if (!jb18Mem.gameRec) return;
+    [jb18Mem.gameRec addObject:@{
+        @"k":[NSString stringWithUTF8String:JB18FenToEPD(fen).c_str()],
+        @"u":[NSString stringWithUTF8String:uci], @"v":@(eval), @"p":@(ply)}];
+}
+
+static void JB18MemFinish(double lastEval) {
+    if (!jb18Mem.data || !jb18Mem.gameRec || jb18Mem.gameRec.count == 0) return;
+    double res = lastEval >= 300 ? 1.0 : (lastEval <= -300 ? 0.0 : 0.5);
+    NSMutableDictionary *op = jb18Mem.data[@"opening"];
+    if (![op isKindOfClass:[NSMutableDictionary class]]) { op = [NSMutableDictionary new]; jb18Mem.data[@"opening"] = op; }
+    NSMutableDictionary *les = jb18Mem.data[@"lessons"];
+    if (![les isKindOfClass:[NSMutableDictionary class]]) { les = [NSMutableDictionary new]; jb18Mem.data[@"lessons"] = les; }
+    for (NSUInteger i = 0; i < jb18Mem.gameRec.count && i < 30; i++) {
+        NSDictionary *r = jb18Mem.gameRec[i];
+        NSString *k = r[@"k"], *u = r[@"u"];
+        NSMutableDictionary *nd = op[k]; if (!nd) { nd = [NSMutableDictionary new]; op[k] = nd; }
+        NSMutableDictionary *st = nd[u]; if (!st) { st = [@{@"n":@0,@"s":@0.0} mutableCopy]; nd[u] = st; }
+        st[@"n"] = @([st[@"n"] intValue] + 1);
+        st[@"s"] = @([st[@"s"] doubleValue] + res);
+    }
+    for (NSUInteger i = 0; i + 1 < jb18Mem.gameRec.count; i++) {
+        NSDictionary *r = jb18Mem.gameRec[i];
+        double v = [r[@"v"] doubleValue];
+        if (fabs(v) >= 2000) continue;
+        double worst = v;
+        for (NSUInteger j = i+1; j <= i+2 && j < jb18Mem.gameRec.count; j++) {
+            double vj = [jb18Mem.gameRec[j][@"v"] doubleValue];
+            if (vj < worst) worst = vj;
+        }
+        if (v - worst >= 150) {
+            NSString *k = r[@"k"], *u = r[@"u"];
+            NSMutableDictionary *pl = les[k]; if (!pl) { pl = [NSMutableDictionary new]; les[k] = pl; }
+            pl[u] = @(fmin(600.0, [pl[u] doubleValue] + 0.5 * (v - worst)));
+        }
+    }
+    jb18Mem.data[@"games"] = @([jb18Mem.data[@"games"] intValue] + 1);
+    [jb18Mem.gameRec removeAllObjects];
+    NSData *json = [NSJSONSerialization dataWithJSONObject:jb18Mem.data options:0 error:nil];
+    if (json && jb18Mem.path) [json writeToFile:jb18Mem.path atomically:YES];
+    NSLog(@"[JB-18] Memory saved (result=%.1f)", res);
+}
+
 static void JB18LoadBooks(void) {
     if (jb18.loaded) return;
     jb18.loaded = YES;
@@ -5177,9 +5639,12 @@ static void JB18LoadBooks(void) {
                   jb18.alphaGM[0], jb18.alphaGM[1], jb18.alphaGM[2]);
         }
     }
+
+    JB18MemLoad();
 }
 
 static void JB18NewGame(void) {
+    if (jb18Brain.moveCount > 0) JB18MemFinish(jb18Brain.lastEval);
     jb18.gameCount++;
     int r = arc4random_uniform(100);
     if (r < 40) jb18.mood = 0;      // Fischer: sharp
@@ -5188,6 +5653,7 @@ static void JB18NewGame(void) {
     jb18.moodAlpha[0] = jb18.mood == 0 ? 0.6 : 0.2;
     jb18.moodAlpha[1] = jb18.mood == 1 ? 0.6 : 0.2;
     jb18.moodAlpha[2] = jb18.mood == 2 ? 0.6 : 0.2;
+    JB18BrainNewGame();
     static const char *names[] = {"Fischer", "Carlsen", "Sindarov"};
     NSLog(@"[JB-18] New game #%d, mood: %s", jb18.gameCount, names[jb18.mood]);
 }
@@ -5257,10 +5723,22 @@ static BOOL CAPExternalJB18Move(const char *fen, int elo, std::string &bestMove)
     if (isNewGame) JB18NewGame();
     jb18LastPly = ply;
 
-    // Opening book lookup first
+    // Jerich Gambit: signature opening system (checked before book)
+    if (jb18Brain.playGambit) {
+        std::string gambitMove = JB18GambitLookup(fen);
+        if (!gambitMove.empty()) {
+            bestMove = gambitMove;
+            JB18MemRecord(fen, gambitMove.c_str(), 0, ply);
+            NSLog(@"[JB-18] Jerich Gambit: %s (ply: %d)", gambitMove.c_str(), ply);
+            return YES;
+        }
+    }
+
+    // Opening book lookup
     std::string bookMove = JB18BookLookup(fen);
     if (!bookMove.empty() && bookMove.size() >= 4) {
         bestMove = bookMove;
+        JB18MemRecord(fen, bookMove.c_str(), 0, ply);
         NSLog(@"[JB-18] Book move: %s (mood: %d, ply: %d)", bookMove.c_str(), jb18.mood, ply);
         return YES;
     }
@@ -5388,9 +5866,21 @@ done:
 
     int bestScoreVal = scoredMoves[0].second;
 
-    // Blink (oversight): small chance of picking a move outside the best window
+    // Parse board for all scoring systems
+    JB18Board instBoard;
+    JB18ParseBoard(fen, instBoard);
+    int instPhase = JB18GamePhase(instBoard);
+    int brainSide = instBoard.turn;
+    double instAlpha = jb18.hasInstinct ? jb18.alphaGM[jb18.mood] : 0;
+
+    // Brain: feel the position, update the plan
+    JB18BrainFeel(instBoard, brainSide, bestScoreVal);
+    JB18BrainUpdatePlan(instBoard, brainSide, bestScoreVal, ply);
+
+    // Blink (oversight): brain frustration/fear/fatigue multiply probability
+    double blinkP = ep.pBlink * JB18BrainBlinkMult(elo, ply);
     double blinkRoll = (double)arc4random() / UINT32_MAX;
-    if (ep.pBlink > 0 && blinkRoll < ep.pBlink && scoredMoves.size() > 1) {
+    if (blinkP > 0 && blinkRoll < blinkP && scoredMoves.size() > 1) {
         std::vector<std::pair<std::string, int>> blinkPool;
         for (auto &mv : scoredMoves) {
             if (mv.second < bestScoreVal - ep.window &&
@@ -5400,24 +5890,17 @@ done:
         if (!blinkPool.empty()) {
             size_t idx = arc4random_uniform((uint32_t)blinkPool.size());
             bestMove = blinkPool[idx].first;
-            NSLog(@"[JB-18] Blink move: %s (score %d, best %d, elo %d)",
-                  bestMove.c_str(), blinkPool[idx].second, bestScoreVal, elo);
+            JB18MemRecord(fen, bestMove.c_str(), blinkPool[idx].second, ply);
+            NSLog(@"[JB-18] Blink: %s (score %d, best %d, frust=%.2f)",
+                  bestMove.c_str(), blinkPool[idx].second, bestScoreVal, jb18Brain.frustration);
             return YES;
         }
     }
 
-    // Parse board for instinct scoring
-    JB18Board instBoard;
-    int instPhase = 0;
-    double instAlpha = 0;
-    if (jb18.hasInstinct) {
-        JB18ParseBoard(fen, instBoard);
-        instPhase = JB18GamePhase(instBoard);
-        instAlpha = jb18.alphaGM[jb18.mood];
-    }
-
-    // Boltzmann selection from scored moves (personality + master instinct)
-    double tau = 0.08 + 0.04 * jb18.moodAlpha[2];
+    // Boltzmann selection with personality + instinct + brain + bait + memory
+    double tau = (0.08 + 0.04 * jb18.moodAlpha[2]) * JB18BrainTauMult(elo);
+    double brainA = JB18BrainAmplitude(elo);
+    double brainRisk = JB18BrainRisk(elo);
 
     std::vector<std::pair<std::string, double>> eligible;
     for (auto &mv : scoredMoves) {
@@ -5428,14 +5911,13 @@ done:
         bestMove = scoredMoves[0].first;
     } else {
         double maxS = eligible[0].second;
-        double sum = 0;
+        double sumP = 0;
         std::vector<double> probs;
         for (auto &e : eligible) {
-            double instLogit = 0;
-            if (jb18.hasInstinct && e.first.size() >= 4) {
-                int from = (e.first[1] - '1') * 8 + (e.first[0] - 'a');
-                int to   = (e.first[3] - '1') * 8 + (e.first[2] - 'a');
-                int pm = 0;
+            int from = -1, to = -1, pm = 0;
+            if (e.first.size() >= 4) {
+                from = (e.first[1] - '1') * 8 + (e.first[0] - 'a');
+                to   = (e.first[3] - '1') * 8 + (e.first[2] - 'a');
                 if (e.first.size() >= 5) {
                     switch (e.first[4]) {
                         case 'q': pm=5; break; case 'r': pm=4; break;
@@ -5443,30 +5925,75 @@ done:
                         default: break;
                     }
                 }
+            }
+
+            // Master instinct
+            double instLogit = 0;
+            if (jb18.hasInstinct && from >= 0) {
                 double feat[22];
                 JB18InstFeatures(instBoard, from, to, pm, feat);
                 for (int fi = 0; fi < 22; fi++)
                     instLogit += jb18.instW[instPhase][fi] * feat[fi];
             }
-            double p = exp((e.second - maxS) / (tau * 100.0) + instAlpha * instLogit);
+
+            // Personality world model (7 terms)
+            double persJ = 0;
+            if (from >= 0)
+                persJ = JB18PersonalityJ(instBoard, from, to, pm, brainSide, bestScoreVal, jb18.mood);
+
+            // Brain: plan bonus, risk, draw feeling
+            double planB = from >= 0 ? JB18BrainPlanBonus(instBoard, from, to, brainSide, bestScoreVal) : 0;
+            double drawF = JB18BrainDrawFeeling(bestScoreVal);
+            double brainJ = 0.10 * (0.5 + 0.5 * brainA) * planB
+                + 0.06 * brainRisk * persJ
+                + 0.25 * drawF;
+
+            // Signature bait: move looks like a blunder but core scored it well
+            double baitJ = 0;
+            if (from >= 0 && ep.depth >= 6 && e.second >= bestScoreVal - 10) {
+                JB18Board afterBait = JB18DoMove(instBoard, from, to, pm);
+                int movePt = pm ? pm : (instBoard.sq[from] < 0 ? -instBoard.sq[from] : instBoard.sq[from]);
+                if (movePt != 6 && JB18SqAttackedBy(afterBait, to, -brainSide)
+                    && !JB18SqAttackedBy(afterBait, to, brainSide)) {
+                    int hangVal = JB18_PVAL[movePt] * 100;
+                    if (hangVal >= 250 || (hangVal >= 100 && ply < 24)) {
+                        double wBait = 0.12 * (1.0 + 0.6 * jb18.moodAlpha[2] + 0.4 * jb18.moodAlpha[0]);
+                        baitJ = wBait * tanh(hangVal / 300.0);
+                    }
+                }
+            }
+
+            // Lesson penalty from memory
+            double lesP = JB18MemLessonPenalty(fen, e.first.c_str()) / 300.0;
+
+            // Combined exponent
+            double exponent = (e.second - maxS) / (tau * 100.0)
+                + instAlpha * instLogit
+                + 0.3 * persJ + brainJ + baitJ - lesP;
+            double p = exp(exponent);
             probs.push_back(p);
-            sum += p;
+            sumP += p;
         }
-        double r = (double)arc4random() / UINT32_MAX * sum;
+        double r = (double)arc4random() / UINT32_MAX * sumP;
         size_t pick = eligible.size() - 1;
         for (size_t i = 0; i < eligible.size(); i++) {
             r -= probs[i]; if (r <= 0) { pick = i; break; }
         }
         bestMove = eligible[pick].first;
         if (pick > 0) {
-            NSLog(@"[JB-18] Instinct pick: %s (score %d) over best %s (score %d), mood=%d, phase=%d",
+            NSLog(@"[JB-18] Pick: %s (score %d) over %s (score %d), mood=%d, plan=%d",
                   bestMove.c_str(), (int)eligible[pick].second,
-                  eligible[0].first.c_str(), (int)eligible[0].second, jb18.mood, instPhase);
+                  eligible[0].first.c_str(), (int)eligible[0].second, jb18.mood, jb18Brain.plan);
         }
     }
-    NSLog(@"[JB-18] Move: %s (ply: %d, elo: %d, depth: %d, window: %dcp, instinct: %s, reused: %d)",
+
+    // Record move in learning memory
+    JB18MemRecord(fen, bestMove.c_str(), bestScoreVal, ply);
+
+    NSLog(@"[JB-18] Move: %s (ply:%d elo:%d d:%d w:%d inst:%s brain:f%.1f/x%.1f/p%d reused:%d)",
           bestMove.c_str(), ply, elo, ep.depth, ep.window,
-          jb18.hasInstinct ? "on" : "off", (int)reused);
+          jb18.hasInstinct ? "on" : "off",
+          jb18Brain.frustration, jb18Brain.excitement, jb18Brain.plan, (int)reused);
     return YES;
 }
 

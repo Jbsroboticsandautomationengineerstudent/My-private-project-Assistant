@@ -53,6 +53,7 @@ static NSString *const kAutoEngineKey = @"ChessAssistantPro_AutoPlayEngine";
 static NSString *const kWinEveryGameKey = @"ChessAssistantPro_WinEveryGame";
 static const char *kStockfish19Path = "/var/jb/usr/bin/stockfish19";
 static const char *kTriumviratusPath = "/var/jb/usr/bin/triumviratus";
+static const char *kJB18CorePath = "/var/jb/usr/bin/jb18core";
 static const int kEloPresets[] = {
     400, 600, 800, 900, 1000, 1200, 1320,
     1400, 1600, 1800, 2000, 2400, 2800, 3200
@@ -515,7 +516,8 @@ typedef NS_ENUM(NSInteger, CAPMoveSource) {
 typedef NS_ENUM(NSInteger, CAPAutoEngine) {
     CAPAutoEngineMaia,
     CAPAutoEngineStockfish19,
-    CAPAutoEngineTriumviratus
+    CAPAutoEngineTriumviratus,
+    CAPAutoEngineJB18
 };
 
 static NSString *lastObservedPosition = nil; // Main queue only.
@@ -531,7 +533,7 @@ static CAPAutoEngine CAPSelectedAutoEngine(void) {
             ([defaults integerForKey:kGodEngineKey] == 1 ?
              CAPAutoEngineTriumviratus : CAPAutoEngineStockfish19);
     NSInteger value = [defaults integerForKey:kAutoEngineKey];
-    return value >= CAPAutoEngineMaia && value <= CAPAutoEngineTriumviratus ?
+    return value >= CAPAutoEngineMaia && value <= CAPAutoEngineJB18 ?
         (CAPAutoEngine)value : CAPAutoEngineMaia;
 }
 
@@ -1659,6 +1661,7 @@ static dispatch_queue_t CAPEngineQueue(void) {
 static BOOL CAPExternalEngineMove(const char *path, const char *fen,
                                   BOOL stockfish19, int requestedElo,
                                   std::string &bestMove);
+static BOOL CAPExternalJB18Move(const char *fen, std::string &bestMove);
 static std::atomic<uint64_t> engineGeneration{0};
 static int CAPRequestedStockfishElo(void);
 
@@ -4871,6 +4874,77 @@ done:
     return success;
 }
 
+static BOOL CAPExternalJB18Move(const char *fen, std::string &bestMove) {
+    if (!fen || access(kJB18CorePath, X_OK) != 0) return NO;
+    int input[2] = {-1, -1}, output[2] = {-1, -1};
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, input) != 0) return NO;
+    if (pipe(output) != 0) { close(input[0]); close(input[1]); return NO; }
+    int noSigPipe = 1;
+    if (setsockopt(input[1], SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, sizeof(noSigPipe)) != 0) {
+        close(input[0]); close(input[1]); close(output[0]); close(output[1]);
+        return NO;
+    }
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, input[0], STDIN_FILENO);
+    posix_spawn_file_actions_adddup2(&actions, output[1], STDOUT_FILENO);
+    posix_spawn_file_actions_adddup2(&actions, output[1], STDERR_FILENO);
+    posix_spawn_file_actions_addclose(&actions, input[1]);
+    posix_spawn_file_actions_addclose(&actions, output[0]);
+    char *const arguments[] = {const_cast<char *>(kJB18CorePath), nullptr};
+    pid_t pid = 0;
+    int status = posix_spawn(&pid, kJB18CorePath, &actions, nullptr, arguments, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    close(input[0]); close(output[1]);
+    if (status != 0) { close(input[1]); close(output[0]); return NO; }
+
+    auto writeLine = [&](const char *cmd) {
+        std::string line(cmd);
+        line += '\n';
+        write(input[1], line.c_str(), line.size());
+    };
+
+    writeLine("newgame");
+
+    std::string scoreCmd = "score -1 12 2000 fen ";
+    scoreCmd += fen;
+    writeLine(scoreCmd.c_str());
+
+    BOOL success = NO;
+    char buf[8192];
+    std::string accumulated;
+    while (true) {
+        ssize_t n = read(output[0], buf, sizeof(buf) - 1);
+        if (n <= 0) break;
+        buf[n] = '\0';
+        accumulated += buf;
+        size_t pos;
+        while ((pos = accumulated.find('\n')) != std::string::npos) {
+            std::string line = accumulated.substr(0, pos);
+            accumulated.erase(0, pos + 1);
+            if (line.compare(0, 7, "result ") == 0) {
+                std::istringstream iss(line);
+                std::string token;
+                iss >> token; // "result"
+                iss >> token; // depth
+                iss >> token; // nodes
+                iss >> token; // seldepth
+                if (iss >> token) {
+                    bestMove = token;
+                    success = YES;
+                }
+                goto done;
+            }
+        }
+    }
+done:
+    writeLine("quit");
+    close(input[1]); close(output[0]);
+    kill(pid, SIGKILL);
+    while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
+    return success;
+}
+
 static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
                         uintptr_t arg3, EngineCallback callback) {
     if (!originalEngineGo) return;
@@ -4896,12 +4970,19 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
     }
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     int requestedElo = CAPRequestedStockfishElo();
-    BOOL useTriumviratus = [defaults boolForKey:kAutoPlayKey] &&
+    CAPAutoEngine selectedEngine = [defaults boolForKey:kAutoPlayKey] &&
         CAPSelectedAutoEngine() != CAPAutoEngineMaia ?
-        CAPSelectedAutoEngine() == CAPAutoEngineTriumviratus :
+        CAPSelectedAutoEngine() : CAPAutoEngineStockfish19;
+    BOOL useJB18 = selectedEngine == CAPAutoEngineJB18;
+    BOOL useTriumviratus = selectedEngine == CAPAutoEngineTriumviratus ||
         [defaults integerForKey:kGodEngineKey] == 1;
-    if (access(useTriumviratus ? kTriumviratusPath : kStockfish19Path, X_OK) != 0 &&
+    if (!useJB18 &&
+        access(useTriumviratus ? kTriumviratusPath : kStockfish19Path, X_OK) != 0 &&
         access(kStockfish19Path, X_OK) != 0) {
+        originalEngineGo(fen, arg1, arg2, arg3, forwarded);
+        return;
+    }
+    if (useJB18 && access(kJB18CorePath, X_OK) != 0) {
         originalEngineGo(fen, arg1, arg2, arg3, forwarded);
         return;
     }
@@ -4911,12 +4992,15 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
         std::string move;
         BOOL found = NO;
         @try {
-            // Always use Stockfish for MultiPV analysis + HE, regardless of engine selection
-            found = CAPExternalEngineMove(kStockfish19Path, position.UTF8String,
-                                          YES, requestedElo, move);
-            if (!found && useTriumviratus)
-                found = CAPExternalEngineMove(kTriumviratusPath, position.UTF8String,
-                                              NO, requestedElo, move);
+            if (useJB18) {
+                found = CAPExternalJB18Move(position.UTF8String, move);
+            } else {
+                found = CAPExternalEngineMove(kStockfish19Path, position.UTF8String,
+                                              YES, requestedElo, move);
+                if (!found && useTriumviratus)
+                    found = CAPExternalEngineMove(kTriumviratusPath, position.UTF8String,
+                                                  NO, requestedElo, move);
+            }
         } @catch (NSException *exception) {
             NSLog(@"[ChessAssistantPro] External engine failed: %@", exception);
         }
@@ -5040,7 +5124,7 @@ static void CAPInsertAutoPlay(id panel) {
     UIView *autoEngineRow = objc_getAssociatedObject(panel, &kAutoEngineRowKey);
     if (![autoEngineRow isDescendantOfView:(UIView *)panel]) {
         UISegmentedControl *choice = [[UISegmentedControl alloc]
-            initWithItems:@[@"Maia", @"SF 19", @"Trium"]];
+            initWithItems:@[@"Maia", @"SF 19", @"Trium", @"JB-18"]];
         choice.selectedSegmentIndex = CAPSelectedAutoEngine();
         [choice addTarget:panel action:@selector(cap_autoEngineChanged:)
              forControlEvents:UIControlEventValueChanged];
@@ -5384,7 +5468,7 @@ static void CAPInstallDumpGesture(id panel) {
 }
 %new
 - (void)cap_autoEngineChanged:(UISegmentedControl *)sender {
-    if (sender.selectedSegmentIndex < 0 || sender.selectedSegmentIndex > 2) return;
+    if (sender.selectedSegmentIndex < 0 || sender.selectedSegmentIndex > 3) return;
     [[NSUserDefaults standardUserDefaults] setInteger:sender.selectedSegmentIndex forKey:kAutoEngineKey];
     CAPSyncEngineChoiceUI(self);
     ++autoPlayGeneration;

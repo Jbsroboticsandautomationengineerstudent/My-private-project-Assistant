@@ -1,0 +1,28 @@
+{
+  "scale": {
+    "ctrl": 1.7349,
+    "thrift": 2.0972,
+    "psych": 0.2103,
+    "skate": 0.4348,
+    "hack": 2.8804,
+    "faith": 0.2674,
+    "pioneer": 0.1934,
+    "conform": 0.322
+  },
+  "latent_scale": {
+    "1": 0.7635,
+    "2": 0.5527,
+    "3": 0.4375,
+    "4": 0.8504,
+    "5": 0.6045
+  },
+  "corpus_positions": 6000,
+  "seed": 7,
+  "generated": "2026-11-30 14:48:10",
+  "ceiling": {
+    "fallback": 2395
+  },
+  "ceiling_status": {
+    "fallback": "MEASURED at Master (fast core, tuned judgment, human brain), 3+0: 9.5/20 vs Stockfish 16 UCI_Elo 2400, 5/20 vs 2600, CI 2280-2510; 1+0: ~2220 (CI 2085-2355)"
+  }
+}

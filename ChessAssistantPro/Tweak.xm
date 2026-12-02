@@ -255,6 +255,32 @@ static id<MLFeatureProvider> CAPONNXPredict(id<MLFeatureProvider> input, NSError
                 }
                 gMaiaLogitEntropy = ent;
 
+                if (gMaia3Capturing) {
+                    gMaia3TopCount = 0;
+                    int indices[3] = {-1, -1, -1};
+                    double probs[3] = {0, 0, 0};
+                    for (size_t j = 0; j < count; j++) {
+                        double p = std::exp((double)(logits[j] - maxLogit)) / sumExp;
+                        for (int k = 0; k < 3; k++) {
+                            if (p > probs[k]) {
+                                for (int m = 2; m > k; m--) {
+                                    indices[m] = indices[m-1];
+                                    probs[m] = probs[m-1];
+                                }
+                                indices[k] = (int)j;
+                                probs[k] = p;
+                                break;
+                            }
+                        }
+                    }
+                    for (int k = 0; k < 3; k++) {
+                        if (indices[k] >= 0 && probs[k] > 0.01) {
+                            gMaia3Tops[gMaia3TopCount] = {indices[k], probs[k]};
+                            gMaia3TopCount++;
+                        }
+                    }
+                }
+
                 // --- Step 3: position-adaptive temperature (PDF Section 3) ---
                 // KL(q_T || p_0) ≈ (T-1)² · Var[logits] / (2T²)
                 // We want KL < 0.005 per move (stays under e-process threshold
@@ -524,6 +550,11 @@ typedef NS_ENUM(NSInteger, CAPAutoEngine) {
 };
 
 static CAPAutoEngine CAPActiveEngine = CAPAutoEngineMaia;
+
+struct CAPMaia3Top { int idx; double prob; };
+static BOOL gMaia3Capturing = NO;
+static CAPMaia3Top gMaia3Tops[3] = {};
+static int gMaia3TopCount = 0;
 
 static NSString *lastObservedPosition = nil; // Main queue only.
 static NSString *cachedMaiaMove = nil, *cachedMaiaFEN = nil;
@@ -6046,6 +6077,35 @@ struct CAPMaia3Move {
     double pct;
 };
 
+static std::string CAPMaia3DecodeIndex(int idx, BOOL blackToMove) {
+    static const char files[] = "abcdefgh";
+    static const char ranks[] = "12345678";
+    static const char promos[] = "qrbn";
+    char uci[6] = {};
+    if (idx < 4096) {
+        int fromSq = idx / 64;
+        int toSq = idx % 64;
+        int ff = fromSq % 8, fr = fromSq / 8;
+        int tf = toSq % 8, tr = toSq / 8;
+        if (blackToMove) { fr = 7 - fr; tr = 7 - tr; }
+        uci[0] = files[ff]; uci[1] = ranks[fr];
+        uci[2] = files[tf]; uci[3] = ranks[tr];
+    } else {
+        int pidx = idx - 4096;
+        int fromFile = pidx / 32;
+        int rest = pidx % 32;
+        int toFile = rest / 4;
+        int piece = rest % 4;
+        if (fromFile > 7 || toFile > 7 || piece > 3) return "";
+        int fromRank = blackToMove ? 1 : 6;
+        int toRank = blackToMove ? 0 : 7;
+        uci[0] = files[fromFile]; uci[1] = ranks[fromRank];
+        uci[2] = files[toFile]; uci[3] = ranks[toRank];
+        uci[4] = promos[piece];
+    }
+    return std::string(uci);
+}
+
 static BOOL CAPMaia3Query(const char *fen, std::vector<CAPMaia3Move> &topMoves) {
     if (!originalMaiaGo) {
         NSLog(@"[Maia3] MaiaGo not hooked, cannot query");
@@ -6057,38 +6117,42 @@ static BOOL CAPMaia3Query(const char *fen, std::vector<CAPMaia3Move> &topMoves) 
         rating = kMaia3RatingDefault;
     rating = CAPMaia3SnapRating(rating);
 
-    __block MaiaResult captured = {};
+    BOOL blackToMove = fen && strstr(fen, " b ") != nullptr;
+
+    gMaia3Capturing = YES;
+    gMaia3TopCount = 0;
+
     __block BOOL gotResult = NO;
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     originalMaiaGo(fen, (uintptr_t)rating, (uintptr_t)rating,
                    ^(MaiaResult result) {
-        captured = result;
         gotResult = YES;
         dispatch_semaphore_signal(sem);
     });
     dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC));
 
-    if (!gotResult || strnlen(captured.move, sizeof(captured.move)) < 4) {
+    gMaia3Capturing = NO;
+
+    if (!gotResult || gMaia3TopCount == 0) {
         NSLog(@"[Maia3] ONNX inference returned no result");
         return NO;
     }
 
     topMoves.clear();
-    topMoves.push_back({std::string(captured.move, strnlen(captured.move, 8)), 0});
-    for (int i = 0; i < 4; i++) {
-        size_t len = strnlen(captured.moves[i], 8);
-        if (len >= 4) {
-            topMoves.push_back({std::string(captured.moves[i], len),
-                                captured.values[i]});
-        }
+    for (int i = 0; i < gMaia3TopCount; i++) {
+        std::string uci = CAPMaia3DecodeIndex(gMaia3Tops[i].idx, blackToMove);
+        if (uci.size() >= 4)
+            topMoves.push_back({uci, gMaia3Tops[i].prob});
     }
-    if (topMoves.size() > 3) topMoves.resize(3);
 
-    NSLog(@"[Maia3] ONNX rating=%d: %s, %s, %s",
-          rating,
+    NSLog(@"[Maia3] ONNX rating=%d black=%d: %s %.1f%%, %s %.1f%%, %s %.1f%%",
+          rating, blackToMove,
           topMoves.size() > 0 ? topMoves[0].uci.c_str() : "-",
+          topMoves.size() > 0 ? topMoves[0].pct * 100 : 0,
           topMoves.size() > 1 ? topMoves[1].uci.c_str() : "-",
-          topMoves.size() > 2 ? topMoves[2].uci.c_str() : "-");
+          topMoves.size() > 1 ? topMoves[1].pct * 100 : 0,
+          topMoves.size() > 2 ? topMoves[2].uci.c_str() : "-",
+          topMoves.size() > 2 ? topMoves[2].pct * 100 : 0);
     return topMoves.size() > 0;
 }
 

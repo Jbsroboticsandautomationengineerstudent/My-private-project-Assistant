@@ -55,8 +55,6 @@ static const char *kStockfish19Path = "/var/jb/usr/bin/stockfish19";
 static const char *kTriumviratusPath = "/var/jb/usr/bin/triumviratus";
 static const char *kJB18CorePath = "/var/jb/usr/bin/jb18core";
 static const char *kJB18DataDir = "/var/jb/usr/share/jb18";
-static const char *kLc0Path = "/var/jb/usr/bin/lc0";
-static const char *kMaiaWeightsDir = "/var/jb/usr/share/maia";
 static NSString *const kMaia3RatingKey = @"ChessAssistantPro_Maia3Rating";
 static const int kEloPresets[] = {
     400, 600, 800, 900, 1000, 1200, 1320,
@@ -6025,9 +6023,9 @@ done:
 }
 
 // =====================================================================
-// Maia3-5m Human Engine — local lc0 + Maia weights via UCI protocol.
-// Returns top 3 human moves with policy (probability) percentages.
-// Falls back to Lichess Masters Opening Explorer if lc0 is not installed.
+// Maia3-5m Human Engine — uses the on-device ONNX model (maia3_79m_int32.onnx).
+// Calls the app's built-in MaiaGo which runs the real Maia neural network locally.
+// Returns top 3 human moves via the MaiaResult struct.
 // Arrow color: rgb(56, 189, 248) — cyan, matching ChessSigma.
 // Rating range: 600–2600 in 50-point steps (41 levels).
 // =====================================================================
@@ -6036,9 +6034,6 @@ static const int kMaia3RatingMin = 600;
 static const int kMaia3RatingMax = 2600;
 static const int kMaia3RatingStep = 50;
 static const int kMaia3RatingDefault = 1400;
-static const int kMaiaWeightRatings[] = {1100,1200,1300,1400,1500,1600,1700,1800,1900};
-static const int kMaiaWeightCount = 9;
-
 static int CAPMaia3SnapRating(int target) {
     if (target < kMaia3RatingMin) target = kMaia3RatingMin;
     if (target > kMaia3RatingMax) target = kMaia3RatingMax;
@@ -6046,206 +6041,55 @@ static int CAPMaia3SnapRating(int target) {
                               / kMaia3RatingStep) * kMaia3RatingStep;
 }
 
-static int CAPMaia3NearestWeight(int target) {
-    int best = 0;
-    for (int i = 1; i < kMaiaWeightCount; i++)
-        if (abs(kMaiaWeightRatings[i] - target) < abs(kMaiaWeightRatings[best] - target))
-            best = i;
-    return kMaiaWeightRatings[best];
-}
-
 struct CAPMaia3Move {
     std::string uci;
     double pct;
 };
 
-static BOOL CAPMaia3QueryLocal(const char *fen, int rating,
-                               std::vector<CAPMaia3Move> &topMoves) {
-    if (access(kLc0Path, X_OK) != 0) return NO;
-    int weightRating = CAPMaia3NearestWeight(rating);
-    char weightsPath[256];
-    snprintf(weightsPath, sizeof(weightsPath), "%s/maia-%d.pb.gz",
-             kMaiaWeightsDir, weightRating);
-    if (access(weightsPath, R_OK) != 0) {
-        NSLog(@"[Maia3] Weights not found: %s", weightsPath);
-        return NO;
-    }
-
-    int inPipe[2] = {-1, -1}, outPipe[2] = {-1, -1};
-    if (pipe(inPipe) != 0) return NO;
-    if (pipe(outPipe) != 0) { close(inPipe[0]); close(inPipe[1]); return NO; }
-
-    posix_spawn_file_actions_t actions;
-    posix_spawn_file_actions_init(&actions);
-    posix_spawn_file_actions_adddup2(&actions, inPipe[0], STDIN_FILENO);
-    posix_spawn_file_actions_adddup2(&actions, outPipe[1], STDOUT_FILENO);
-    posix_spawn_file_actions_adddup2(&actions, outPipe[1], STDERR_FILENO);
-    posix_spawn_file_actions_addclose(&actions, inPipe[1]);
-    posix_spawn_file_actions_addclose(&actions, outPipe[0]);
-
-    char weightsArg[300];
-    snprintf(weightsArg, sizeof(weightsArg), "--weights=%s", weightsPath);
-    char *const args[] = {
-        const_cast<char *>(kLc0Path),
-        weightsArg,
-        const_cast<char *>("--verbose-move-stats"),
-        nullptr
-    };
-    pid_t pid = 0;
-    int status = posix_spawn(&pid, kLc0Path, &actions, nullptr, args, environ);
-    posix_spawn_file_actions_destroy(&actions);
-    close(inPipe[0]); close(outPipe[1]);
-    if (status != 0) { close(inPipe[1]); close(outPipe[0]); return NO; }
-
-    int wfd = inPipe[1], rfd = outPipe[0];
-    CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + 8.0;
-
-    CAPWaitForLine(rfd, "uciok", deadline);
-
-    std::string cmd = "position fen ";
-    cmd += fen;
-    cmd += "\n";
-    CAPWrite(wfd, cmd);
-    CAPWrite(wfd, std::string("go nodes 1\n"));
-
-    struct Ranked { std::string uci; double pct; };
-    std::vector<Ranked> ranked;
-    std::string line;
-    while (CAPReadLine(rfd, line, deadline)) {
-        if (line.substr(0, 11) == "info string") {
-            size_t pPos = line.find("(P:");
-            if (pPos != std::string::npos) {
-                std::string movePart = line.substr(12);
-                size_t sp = movePart.find_first_of(" \t(");
-                std::string move = sp != std::string::npos ?
-                    movePart.substr(0, sp) : movePart;
-                size_t pctStart = pPos + 3;
-                while (pctStart < line.size() && line[pctStart] == ' ') pctStart++;
-                double pct = 0;
-                size_t pctEnd = line.find('%', pctStart);
-                if (pctEnd != std::string::npos)
-                    pct = atof(line.substr(pctStart, pctEnd - pctStart).c_str());
-                if (CAPUciMove(move) && pct > 0)
-                    ranked.push_back({move, pct / 100.0});
-            }
-        }
-        if (line.substr(0, 8) == "bestmove") break;
-    }
-
-    CAPWrite(wfd, std::string("quit\n"));
-    close(wfd); close(rfd);
-    int ws; waitpid(pid, &ws, 0);
-
-    if (ranked.empty()) return NO;
-    std::sort(ranked.begin(), ranked.end(), [](const Ranked &a, const Ranked &b) {
-        return a.pct > b.pct;
-    });
-
-    topMoves.clear();
-    for (int i = 0; i < 3 && i < (int)ranked.size(); i++)
-        topMoves.push_back({ranked[i].uci, ranked[i].pct});
-
-    NSLog(@"[Maia3] Local lc0 rating=%d: %s %.1f%%, %s %.1f%%, %s %.1f%%",
-          weightRating,
-          topMoves.size() > 0 ? topMoves[0].uci.c_str() : "-",
-          topMoves.size() > 0 ? topMoves[0].pct * 100 : 0,
-          topMoves.size() > 1 ? topMoves[1].uci.c_str() : "-",
-          topMoves.size() > 1 ? topMoves[1].pct * 100 : 0,
-          topMoves.size() > 2 ? topMoves[2].uci.c_str() : "-",
-          topMoves.size() > 2 ? topMoves[2].pct * 100 : 0);
-    return YES;
-}
-
-static BOOL CAPMaia3QueryLichess(const char *fen,
-                                 std::vector<CAPMaia3Move> &topMoves) {
-    NSString *fenStr = [NSString stringWithUTF8String:fen];
-    NSString *encoded = [fenStr stringByAddingPercentEncodingWithAllowedCharacters:
-        [NSCharacterSet URLQueryAllowedCharacterSet]];
-    NSString *urlStr = [NSString stringWithFormat:
-        @"https://explorer.lichess.org/masters?fen=%@&topGames=0&recentGames=0", encoded];
-
-    NSURL *url = [NSURL URLWithString:urlStr];
-    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
-    request.HTTPMethod = @"GET";
-    [request setValue:@"application/json" forHTTPHeaderField:@"Accept"];
-    request.timeoutInterval = 10.0;
-
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    __block NSData *responseData = nil;
-    __block NSHTTPURLResponse *httpResponse = nil;
-
-    NSURLSessionDataTask *task = [[NSURLSession sharedSession]
-        dataTaskWithRequest:request
-        completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-            if (!error) {
-                responseData = data;
-                httpResponse = (NSHTTPURLResponse *)response;
-            } else {
-                NSLog(@"[Maia3] Lichess network error: %@", error.localizedDescription);
-            }
-            dispatch_semaphore_signal(sem);
-        }];
-    [task resume];
-    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
-
-    if (!responseData || httpResponse.statusCode != 200) {
-        NSLog(@"[Maia3] Lichess HTTP %ld", (long)(httpResponse ? httpResponse.statusCode : 0));
-        return NO;
-    }
-
-    NSError *parseError = nil;
-    NSDictionary *json = [NSJSONSerialization JSONObjectWithData:responseData
-                                                        options:0 error:&parseError];
-    if (parseError || ![json isKindOfClass:NSDictionary.class]) return NO;
-
-    NSArray *moves = json[@"moves"];
-    if (![moves isKindOfClass:NSArray.class] || moves.count == 0) return NO;
-
-    long long totalGames = 0;
-    for (NSDictionary *m in moves) {
-        totalGames += [m[@"white"] longLongValue] + [m[@"draws"] longLongValue]
-                    + [m[@"black"] longLongValue];
-    }
-    if (totalGames == 0) return NO;
-
-    struct Ranked { std::string uci; double pct; };
-    std::vector<Ranked> ranked;
-    for (NSDictionary *m in moves) {
-        NSString *uci = m[@"uci"];
-        if (![uci isKindOfClass:NSString.class]) continue;
-        long long games = [m[@"white"] longLongValue] + [m[@"draws"] longLongValue]
-                        + [m[@"black"] longLongValue];
-        ranked.push_back({uci.UTF8String, (double)games / (double)totalGames});
-    }
-    std::sort(ranked.begin(), ranked.end(), [](const Ranked &a, const Ranked &b) {
-        return a.pct > b.pct;
-    });
-
-    topMoves.clear();
-    for (int i = 0; i < 3 && i < (int)ranked.size(); i++)
-        topMoves.push_back({ranked[i].uci, ranked[i].pct});
-
-    NSLog(@"[Maia3] Lichess fallback %d moves from %lld games: %s %.1f%%, %s %.1f%%, %s %.1f%%",
-          (int)topMoves.size(), totalGames,
-          topMoves.size() > 0 ? topMoves[0].uci.c_str() : "-",
-          topMoves.size() > 0 ? topMoves[0].pct * 100 : 0,
-          topMoves.size() > 1 ? topMoves[1].uci.c_str() : "-",
-          topMoves.size() > 1 ? topMoves[1].pct * 100 : 0,
-          topMoves.size() > 2 ? topMoves[2].uci.c_str() : "-",
-          topMoves.size() > 2 ? topMoves[2].pct * 100 : 0);
-    return topMoves.size() > 0;
-}
-
 static BOOL CAPMaia3Query(const char *fen, std::vector<CAPMaia3Move> &topMoves) {
+    if (!originalMaiaGo) {
+        NSLog(@"[Maia3] MaiaGo not hooked, cannot query");
+        return NO;
+    }
     int rating = (int)[[NSUserDefaults standardUserDefaults]
                        integerForKey:kMaia3RatingKey];
     if (rating < kMaia3RatingMin || rating > kMaia3RatingMax)
         rating = kMaia3RatingDefault;
     rating = CAPMaia3SnapRating(rating);
 
-    if (CAPMaia3QueryLocal(fen, rating, topMoves)) return YES;
-    NSLog(@"[Maia3] lc0 not available, trying Lichess masters fallback");
-    return CAPMaia3QueryLichess(fen, topMoves);
+    __block MaiaResult captured = {};
+    __block BOOL gotResult = NO;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    originalMaiaGo(fen, (uintptr_t)rating, (uintptr_t)rating,
+                   ^(MaiaResult result) {
+        captured = result;
+        gotResult = YES;
+        dispatch_semaphore_signal(sem);
+    });
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC));
+
+    if (!gotResult || strnlen(captured.move, sizeof(captured.move)) < 4) {
+        NSLog(@"[Maia3] ONNX inference returned no result");
+        return NO;
+    }
+
+    topMoves.clear();
+    topMoves.push_back({std::string(captured.move, strnlen(captured.move, 8)), 0});
+    for (int i = 0; i < 4; i++) {
+        size_t len = strnlen(captured.moves[i], 8);
+        if (len >= 4) {
+            topMoves.push_back({std::string(captured.moves[i], len),
+                                captured.values[i]});
+        }
+    }
+    if (topMoves.size() > 3) topMoves.resize(3);
+
+    NSLog(@"[Maia3] ONNX rating=%d: %s, %s, %s",
+          rating,
+          topMoves.size() > 0 ? topMoves[0].uci.c_str() : "-",
+          topMoves.size() > 1 ? topMoves[1].uci.c_str() : "-",
+          topMoves.size() > 2 ? topMoves[2].uci.c_str() : "-");
+    return topMoves.size() > 0;
 }
 
 static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,

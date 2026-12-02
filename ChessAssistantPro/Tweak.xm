@@ -55,6 +55,9 @@ static const char *kStockfish19Path = "/var/jb/usr/bin/stockfish19";
 static const char *kTriumviratusPath = "/var/jb/usr/bin/triumviratus";
 static const char *kJB18CorePath = "/var/jb/usr/bin/jb18core";
 static const char *kJB18DataDir = "/var/jb/usr/share/jb18";
+static const char *kLc0Path = "/var/jb/usr/bin/lc0";
+static const char *kMaiaWeightsDir = "/var/jb/usr/share/maia";
+static NSString *const kMaia3RatingKey = @"ChessAssistantPro_Maia3Rating";
 static const int kEloPresets[] = {
     400, 600, 800, 900, 1000, 1200, 1320,
     1400, 1600, 1800, 2000, 2400, 2800, 3200
@@ -518,8 +521,11 @@ typedef NS_ENUM(NSInteger, CAPAutoEngine) {
     CAPAutoEngineMaia,
     CAPAutoEngineStockfish19,
     CAPAutoEngineTriumviratus,
-    CAPAutoEngineJB18
+    CAPAutoEngineJB18,
+    CAPAutoEngineMaia3
 };
+
+static CAPAutoEngine CAPActiveEngine = CAPAutoEngineMaia;
 
 static NSString *lastObservedPosition = nil; // Main queue only.
 static NSString *cachedMaiaMove = nil, *cachedMaiaFEN = nil;
@@ -532,11 +538,12 @@ static CAPAutoEngine CAPSelectedAutoEngine(void) {
     if (![defaults objectForKey:kAutoEngineKey]) {
         if ([defaults boolForKey:@"ChessAssist_UseMaia"]) return CAPAutoEngineMaia;
         NSInteger godVal = [defaults integerForKey:kGodEngineKey];
-        return godVal == 2 ? CAPAutoEngineJB18 :
+        return godVal == 3 ? CAPAutoEngineMaia3 :
+            godVal == 2 ? CAPAutoEngineJB18 :
             godVal == 1 ? CAPAutoEngineTriumviratus : CAPAutoEngineStockfish19;
     }
     NSInteger value = [defaults integerForKey:kAutoEngineKey];
-    return value >= CAPAutoEngineMaia && value <= CAPAutoEngineJB18 ?
+    return value >= CAPAutoEngineMaia && value <= CAPAutoEngineMaia3 ?
         (CAPAutoEngine)value : CAPAutoEngineMaia;
 }
 
@@ -6017,6 +6024,230 @@ done:
     return YES;
 }
 
+// =====================================================================
+// Maia3-5m Human Engine — local lc0 + Maia weights via UCI protocol.
+// Returns top 3 human moves with policy (probability) percentages.
+// Falls back to Lichess Masters Opening Explorer if lc0 is not installed.
+// Arrow color: rgb(56, 189, 248) — cyan, matching ChessSigma.
+// Rating range: 600–2600 in 50-point steps (41 levels).
+// =====================================================================
+
+static const int kMaia3RatingMin = 600;
+static const int kMaia3RatingMax = 2600;
+static const int kMaia3RatingStep = 50;
+static const int kMaia3RatingDefault = 1400;
+static const int kMaiaWeightRatings[] = {1100,1200,1300,1400,1500,1600,1700,1800,1900};
+static const int kMaiaWeightCount = 9;
+
+static int CAPMaia3SnapRating(int target) {
+    if (target < kMaia3RatingMin) target = kMaia3RatingMin;
+    if (target > kMaia3RatingMax) target = kMaia3RatingMax;
+    return kMaia3RatingMin + ((target - kMaia3RatingMin + kMaia3RatingStep / 2)
+                              / kMaia3RatingStep) * kMaia3RatingStep;
+}
+
+static int CAPMaia3NearestWeight(int target) {
+    int best = 0;
+    for (int i = 1; i < kMaiaWeightCount; i++)
+        if (abs(kMaiaWeightRatings[i] - target) < abs(kMaiaWeightRatings[best] - target))
+            best = i;
+    return kMaiaWeightRatings[best];
+}
+
+struct CAPMaia3Move {
+    std::string uci;
+    double pct;
+};
+
+static BOOL CAPMaia3QueryLocal(const char *fen, int rating,
+                               std::vector<CAPMaia3Move> &topMoves) {
+    if (access(kLc0Path, X_OK) != 0) return NO;
+    int weightRating = CAPMaia3NearestWeight(rating);
+    char weightsPath[256];
+    snprintf(weightsPath, sizeof(weightsPath), "%s/maia-%d.pb.gz",
+             kMaiaWeightsDir, weightRating);
+    if (access(weightsPath, R_OK) != 0) {
+        NSLog(@"[Maia3] Weights not found: %s", weightsPath);
+        return NO;
+    }
+
+    int inPipe[2] = {-1, -1}, outPipe[2] = {-1, -1};
+    if (pipe(inPipe) != 0) return NO;
+    if (pipe(outPipe) != 0) { close(inPipe[0]); close(inPipe[1]); return NO; }
+
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, inPipe[0], STDIN_FILENO);
+    posix_spawn_file_actions_adddup2(&actions, outPipe[1], STDOUT_FILENO);
+    posix_spawn_file_actions_adddup2(&actions, outPipe[1], STDERR_FILENO);
+    posix_spawn_file_actions_addclose(&actions, inPipe[1]);
+    posix_spawn_file_actions_addclose(&actions, outPipe[0]);
+
+    char weightsArg[300];
+    snprintf(weightsArg, sizeof(weightsArg), "--weights=%s", weightsPath);
+    char *const args[] = {
+        const_cast<char *>(kLc0Path),
+        weightsArg,
+        const_cast<char *>("--verbose-move-stats"),
+        nullptr
+    };
+    pid_t pid = 0;
+    int status = posix_spawn(&pid, kLc0Path, &actions, nullptr, args, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    close(inPipe[0]); close(outPipe[1]);
+    if (status != 0) { close(inPipe[1]); close(outPipe[0]); return NO; }
+
+    int wfd = inPipe[1], rfd = outPipe[0];
+    CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + 8.0;
+
+    CAPWaitForLine(rfd, "uciok", deadline);
+
+    std::string cmd = "position fen ";
+    cmd += fen;
+    cmd += "\n";
+    CAPWrite(wfd, cmd);
+    CAPWrite(wfd, std::string("go nodes 1\n"));
+
+    struct Ranked { std::string uci; double pct; };
+    std::vector<Ranked> ranked;
+    std::string line;
+    while (CAPReadLine(rfd, line, deadline)) {
+        if (line.substr(0, 11) == "info string") {
+            size_t pPos = line.find("(P:");
+            if (pPos != std::string::npos) {
+                std::string movePart = line.substr(12);
+                size_t sp = movePart.find_first_of(" \t(");
+                std::string move = sp != std::string::npos ?
+                    movePart.substr(0, sp) : movePart;
+                size_t pctStart = pPos + 3;
+                while (pctStart < line.size() && line[pctStart] == ' ') pctStart++;
+                double pct = 0;
+                size_t pctEnd = line.find('%', pctStart);
+                if (pctEnd != std::string::npos)
+                    pct = atof(line.substr(pctStart, pctEnd - pctStart).c_str());
+                if (CAPUciMove(move) && pct > 0)
+                    ranked.push_back({move, pct / 100.0});
+            }
+        }
+        if (line.substr(0, 8) == "bestmove") break;
+    }
+
+    CAPWrite(wfd, std::string("quit\n"));
+    close(wfd); close(rfd);
+    int ws; waitpid(pid, &ws, 0);
+
+    if (ranked.empty()) return NO;
+    std::sort(ranked.begin(), ranked.end(), [](const Ranked &a, const Ranked &b) {
+        return a.pct > b.pct;
+    });
+
+    topMoves.clear();
+    for (int i = 0; i < 3 && i < (int)ranked.size(); i++)
+        topMoves.push_back({ranked[i].uci, ranked[i].pct});
+
+    NSLog(@"[Maia3] Local lc0 rating=%d: %s %.1f%%, %s %.1f%%, %s %.1f%%",
+          weightRating,
+          topMoves.size() > 0 ? topMoves[0].uci.c_str() : "-",
+          topMoves.size() > 0 ? topMoves[0].pct * 100 : 0,
+          topMoves.size() > 1 ? topMoves[1].uci.c_str() : "-",
+          topMoves.size() > 1 ? topMoves[1].pct * 100 : 0,
+          topMoves.size() > 2 ? topMoves[2].uci.c_str() : "-",
+          topMoves.size() > 2 ? topMoves[2].pct * 100 : 0);
+    return YES;
+}
+
+static BOOL CAPMaia3QueryLichess(const char *fen,
+                                 std::vector<CAPMaia3Move> &topMoves) {
+    NSString *fenStr = [NSString stringWithUTF8String:fen];
+    NSString *encoded = [fenStr stringByAddingPercentEncodingWithAllowedCharacters:
+        [NSCharacterSet URLQueryAllowedCharacterSet]];
+    NSString *urlStr = [NSString stringWithFormat:
+        @"https://explorer.lichess.org/masters?fen=%@&topGames=0&recentGames=0", encoded];
+
+    NSURL *url = [NSURL URLWithString:urlStr];
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
+    request.HTTPMethod = @"GET";
+    [request setValue:@"application/json" forHTTPHeaderField:@"Accept"];
+    request.timeoutInterval = 10.0;
+
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block NSData *responseData = nil;
+    __block NSHTTPURLResponse *httpResponse = nil;
+
+    NSURLSessionDataTask *task = [[NSURLSession sharedSession]
+        dataTaskWithRequest:request
+        completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+            if (!error) {
+                responseData = data;
+                httpResponse = (NSHTTPURLResponse *)response;
+            } else {
+                NSLog(@"[Maia3] Lichess network error: %@", error.localizedDescription);
+            }
+            dispatch_semaphore_signal(sem);
+        }];
+    [task resume];
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
+
+    if (!responseData || httpResponse.statusCode != 200) {
+        NSLog(@"[Maia3] Lichess HTTP %ld", (long)(httpResponse ? httpResponse.statusCode : 0));
+        return NO;
+    }
+
+    NSError *parseError = nil;
+    NSDictionary *json = [NSJSONSerialization JSONObjectWithData:responseData
+                                                        options:0 error:&parseError];
+    if (parseError || ![json isKindOfClass:NSDictionary.class]) return NO;
+
+    NSArray *moves = json[@"moves"];
+    if (![moves isKindOfClass:NSArray.class] || moves.count == 0) return NO;
+
+    long long totalGames = 0;
+    for (NSDictionary *m in moves) {
+        totalGames += [m[@"white"] longLongValue] + [m[@"draws"] longLongValue]
+                    + [m[@"black"] longLongValue];
+    }
+    if (totalGames == 0) return NO;
+
+    struct Ranked { std::string uci; double pct; };
+    std::vector<Ranked> ranked;
+    for (NSDictionary *m in moves) {
+        NSString *uci = m[@"uci"];
+        if (![uci isKindOfClass:NSString.class]) continue;
+        long long games = [m[@"white"] longLongValue] + [m[@"draws"] longLongValue]
+                        + [m[@"black"] longLongValue];
+        ranked.push_back({uci.UTF8String, (double)games / (double)totalGames});
+    }
+    std::sort(ranked.begin(), ranked.end(), [](const Ranked &a, const Ranked &b) {
+        return a.pct > b.pct;
+    });
+
+    topMoves.clear();
+    for (int i = 0; i < 3 && i < (int)ranked.size(); i++)
+        topMoves.push_back({ranked[i].uci, ranked[i].pct});
+
+    NSLog(@"[Maia3] Lichess fallback %d moves from %lld games: %s %.1f%%, %s %.1f%%, %s %.1f%%",
+          (int)topMoves.size(), totalGames,
+          topMoves.size() > 0 ? topMoves[0].uci.c_str() : "-",
+          topMoves.size() > 0 ? topMoves[0].pct * 100 : 0,
+          topMoves.size() > 1 ? topMoves[1].uci.c_str() : "-",
+          topMoves.size() > 1 ? topMoves[1].pct * 100 : 0,
+          topMoves.size() > 2 ? topMoves[2].uci.c_str() : "-",
+          topMoves.size() > 2 ? topMoves[2].pct * 100 : 0);
+    return topMoves.size() > 0;
+}
+
+static BOOL CAPMaia3Query(const char *fen, std::vector<CAPMaia3Move> &topMoves) {
+    int rating = (int)[[NSUserDefaults standardUserDefaults]
+                       integerForKey:kMaia3RatingKey];
+    if (rating < kMaia3RatingMin || rating > kMaia3RatingMax)
+        rating = kMaia3RatingDefault;
+    rating = CAPMaia3SnapRating(rating);
+
+    if (CAPMaia3QueryLocal(fen, rating, topMoves)) return YES;
+    NSLog(@"[Maia3] lc0 not available, trying Lichess masters fallback");
+    return CAPMaia3QueryLichess(fen, topMoves);
+}
+
 static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
                         uintptr_t arg3, EngineCallback callback) {
     if (!originalEngineGo) return;
@@ -6047,12 +6278,15 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
         CAPSelectedAutoEngine() : CAPAutoEngineStockfish19;
     NSInteger godVal = [defaults integerForKey:kGodEngineKey];
     if (!([defaults boolForKey:kAutoPlayKey] && CAPSelectedAutoEngine() != CAPAutoEngineMaia)) {
-        if (godVal == 2) selectedEngine = CAPAutoEngineJB18;
+        if (godVal == 3) selectedEngine = CAPAutoEngineMaia3;
+        else if (godVal == 2) selectedEngine = CAPAutoEngineJB18;
         else if (godVal == 1) selectedEngine = CAPAutoEngineTriumviratus;
     }
+    CAPActiveEngine = selectedEngine;
     BOOL useJB18 = selectedEngine == CAPAutoEngineJB18;
     BOOL useTriumviratus = selectedEngine == CAPAutoEngineTriumviratus;
-    if (!useJB18 &&
+    BOOL useMaia3 = selectedEngine == CAPAutoEngineMaia3;
+    if (!useJB18 && !useMaia3 &&
         access(useTriumviratus ? kTriumviratusPath : kStockfish19Path, X_OK) != 0 &&
         access(kStockfish19Path, X_OK) != 0) {
         originalEngineGo(fen, arg1, arg2, arg3, forwarded);
@@ -6060,6 +6294,29 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
     }
     // JB-18 handles its own binary check internally (book moves work without binary)
     if (!position) { originalEngineGo(fen, arg1, arg2, arg3, forwarded); return; }
+    if (useMaia3) {
+        dispatch_async(CAPEngineQueue(), ^{
+            if (engineGeneration.load() != request) return;
+            std::vector<CAPMaia3Move> topMoves;
+            BOOL found = CAPMaia3Query(position.UTF8String, topMoves);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (engineGeneration.load() != request) return;
+                if (!found || topMoves.empty()) {
+                    NSLog(@"[Maia3] No data, falling back to embedded engine");
+                    originalEngineGo(position.UTF8String, arg1, arg2, arg3, forwarded);
+                    return;
+                }
+                int count = (int)topMoves.size();
+                EngineLine lines[3] = {};
+                for (int i = 0; i < count && i < 3; i++) {
+                    strlcpy(lines[i].move, topMoves[i].uci.c_str(), sizeof(lines[i].move));
+                    lines[i].value = (int)(topMoves[i].pct * 1000);
+                }
+                forwarded(lines, count);
+            });
+        });
+        return;
+    }
     dispatch_async(CAPEngineQueue(), ^{
         if (engineGeneration.load() != request) return;
         std::string move;
@@ -6109,6 +6366,7 @@ static UIButton *CAPFindPauseButton(UIView *view) {
 static char kAutoPlayRowKey, kAutoEngineRowKey, kDelayRowKey,
             kMinDelayFieldKey, kMaxDelayFieldKey;
 static char kGodEngineRowKey, kStockfishSkillRowKey, kStockfishSkillLabelKey;
+static char kMaia3RatingRowKey, kMaia3RatingLabelKey;
 static char kWinEveryGameRowKey;
 
 static UISegmentedControl *CAPFindSegment(UIView *view) {
@@ -6124,7 +6382,8 @@ static void CAPSyncEngineChoiceUI(id panel) {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     CAPAutoEngine selected = CAPSelectedAutoEngine();
     if (selected != CAPAutoEngineMaia) {
-        NSInteger godIdx = selected == CAPAutoEngineJB18 ? 2 :
+        NSInteger godIdx = selected == CAPAutoEngineMaia3 ? 3 :
+            selected == CAPAutoEngineJB18 ? 2 :
             selected == CAPAutoEngineTriumviratus ? 1 : 0;
         [defaults setInteger:godIdx forKey:kGodEngineKey];
     }
@@ -6132,7 +6391,8 @@ static void CAPSyncEngineChoiceUI(id panel) {
     UIView *godRow = objc_getAssociatedObject(panel, &kGodEngineRowKey);
     UISegmentedControl *god = godRow ? CAPFindSegment(godRow) : nil;
     if (god) {
-        NSInteger godIdx = selected == CAPAutoEngineJB18 ? 2 :
+        NSInteger godIdx = selected == CAPAutoEngineMaia3 ? 3 :
+            selected == CAPAutoEngineJB18 ? 2 :
             selected == CAPAutoEngineTriumviratus ? 1 : 0;
         god.selectedSegmentIndex = godIdx;
     }
@@ -6267,9 +6527,9 @@ static void CAPInsertGodEngine(id panel) {
     }
     if (!stack || ![panel respondsToSelector:@selector(rowTitle:control:)]) return;
     UISegmentedControl *choice = [[UISegmentedControl alloc]
-        initWithItems:@[@"Stockfish 19", @"Triumviratus", @"JB-18"]];
+        initWithItems:@[@"SF 19", @"Triumv", @"JB-18", @"Maia3-5m"]];
     NSInteger godVal = [[NSUserDefaults standardUserDefaults] integerForKey:kGodEngineKey];
-    choice.selectedSegmentIndex = godVal == 2 ? 2 : godVal == 1 ? 1 : 0;
+    choice.selectedSegmentIndex = godVal == 3 ? 3 : godVal == 2 ? 2 : godVal == 1 ? 1 : 0;
     [choice addTarget:panel action:@selector(cap_godEngineChanged:)
        forControlEvents:UIControlEventValueChanged];
     if ([panel respondsToSelector:@selector(styleSeg:)])
@@ -6281,6 +6541,42 @@ static void CAPInsertGodEngine(id panel) {
     if (index == NSNotFound) return;
     [stack insertArrangedSubview:row atIndex:index];
     objc_setAssociatedObject(panel, &kGodEngineRowKey, row, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+    // Maia3-5m rating slider (600–2600, shown only when Maia3-5m is selected)
+    NSInteger maia3Rating = [[NSUserDefaults standardUserDefaults]
+                             integerForKey:kMaia3RatingKey];
+    if (maia3Rating < kMaia3RatingMin || maia3Rating > kMaia3RatingMax)
+        maia3Rating = kMaia3RatingDefault;
+    int maia3Steps = (kMaia3RatingMax - kMaia3RatingMin) / kMaia3RatingStep;
+    int maia3Idx = (int)(maia3Rating - kMaia3RatingMin) / kMaia3RatingStep;
+    UISlider *maia3Slider = [[UISlider alloc] init];
+    maia3Slider.minimumValue = 0;
+    maia3Slider.maximumValue = (float)maia3Steps;
+    maia3Slider.value = (float)maia3Idx;
+    maia3Slider.continuous = YES;
+    maia3Slider.minimumTrackTintColor = [UIColor colorWithRed:56/255.0
+        green:189/255.0 blue:248/255.0 alpha:1.0];
+    [maia3Slider addTarget:panel action:@selector(cap_maia3RatingChanged:)
+        forControlEvents:UIControlEventValueChanged];
+    [maia3Slider addTarget:panel action:@selector(cap_maia3RatingDone:)
+        forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside];
+    NSString *maia3Title = [NSString stringWithFormat:@"Maia Rating: %d", (int)maia3Rating];
+    UIView *maia3Row = ((id (*)(id, SEL, id, id))objc_msgSend)
+        (panel, @selector(rowTitle:control:), maia3Title, maia3Slider);
+    if ([maia3Row isKindOfClass:UIView.class]) {
+        NSUInteger godIdx = [stack.arrangedSubviews indexOfObject:row];
+        if (godIdx != NSNotFound)
+            [stack insertArrangedSubview:maia3Row atIndex:godIdx + 1];
+        maia3Row.hidden = (godVal != 3);
+        objc_setAssociatedObject(panel, &kMaia3RatingRowKey, maia3Row,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        for (UIView *sub in maia3Row.subviews)
+            if ([sub isKindOfClass:UILabel.class]) {
+                objc_setAssociatedObject(panel, &kMaia3RatingLabelKey, sub,
+                                         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                break;
+            }
+    }
 }
 
 // Section 5.4: Win Every Game Mode toggle in overlay
@@ -6538,15 +6834,42 @@ static void CAPInstallDumpGesture(id panel) {
     [[NSUserDefaults standardUserDefaults] setInteger:sender.selectedSegmentIndex
                                                forKey:kGodEngineKey];
     if ([[NSUserDefaults standardUserDefaults] boolForKey:kAutoPlayKey]) {
-        CAPAutoEngine eng = sender.selectedSegmentIndex == 2 ? CAPAutoEngineJB18 :
+        CAPAutoEngine eng = sender.selectedSegmentIndex == 3 ? CAPAutoEngineMaia3 :
+            sender.selectedSegmentIndex == 2 ? CAPAutoEngineJB18 :
             sender.selectedSegmentIndex == 1 ? CAPAutoEngineTriumviratus : CAPAutoEngineStockfish19;
         [[NSUserDefaults standardUserDefaults] setInteger:eng forKey:kAutoEngineKey];
         CAPSyncEngineChoiceUI(self);
     }
+    UIView *maia3Row = objc_getAssociatedObject(self, &kMaia3RatingRowKey);
+    if (maia3Row) maia3Row.hidden = (sender.selectedSegmentIndex != 3);
     ++autoPlayGeneration;
     lastScheduledFEN = nil;
     lastPlayedFEN = nil;
     CAPScheduleCachedMove();
+}
+%new
+- (void)cap_maia3RatingChanged:(UISlider *)sender {
+    int idx = MAX(0, MIN((kMaia3RatingMax - kMaia3RatingMin) / kMaia3RatingStep,
+                         (int)lroundf(sender.value)));
+    [sender setValue:(float)idx animated:NO];
+    int rating = kMaia3RatingMin + idx * kMaia3RatingStep;
+    UILabel *label = objc_getAssociatedObject(self, &kMaia3RatingLabelKey);
+    if (label) label.text = [NSString stringWithFormat:@"Maia Rating: %d", rating];
+}
+%new
+- (void)cap_maia3RatingDone:(UISlider *)sender {
+    int idx = MAX(0, MIN((kMaia3RatingMax - kMaia3RatingMin) / kMaia3RatingStep,
+                         (int)lroundf(sender.value)));
+    [sender setValue:(float)idx animated:NO];
+    int rating = kMaia3RatingMin + idx * kMaia3RatingStep;
+    [[NSUserDefaults standardUserDefaults] setInteger:rating forKey:kMaia3RatingKey];
+    UILabel *label = objc_getAssociatedObject(self, &kMaia3RatingLabelKey);
+    if (label) label.text = [NSString stringWithFormat:@"Maia Rating: %d", rating];
+    engineGeneration.fetch_add(1);
+    ++autoPlayGeneration;
+    lastScheduledFEN = nil;
+    lastPlayedFEN = nil;
+    NSLog(@"[Maia3] Rating set to %d", rating);
 }
 %new
 - (void)cap_autoEngineChanged:(UISegmentedControl *)sender {
@@ -6630,16 +6953,18 @@ static BOOL CAPOriginalArrowCaller(void *caller) {
     return caller && dladdr(caller, &info) && info.dli_fname &&
            strstr(info.dli_fname, "/Chess.dylib");
 }
-static CGColorRef CAPMidnightBlue(void) {
+static CGColorRef CAPEngineArrowColor(void) {
+    if (CAPActiveEngine == CAPAutoEngineMaia3)
+        return [UIColor colorWithRed:56.0/255.0 green:189.0/255.0 blue:248.0/255.0 alpha:1].CGColor;
     return [UIColor colorWithRed:25.0/255.0 green:25.0/255.0 blue:112.0/255.0 alpha:1].CGColor;
 }
 static void CAPSetStrokeColor(CAShapeLayer *layer, SEL selector, CGColorRef color) {
     originalStrokeColor(layer, selector,
-        CAPOriginalArrowCaller(__builtin_return_address(0)) ? CAPMidnightBlue() : color);
+        CAPOriginalArrowCaller(__builtin_return_address(0)) ? CAPEngineArrowColor() : color);
 }
 static void CAPSetFillColor(CAShapeLayer *layer, SEL selector, CGColorRef color) {
     originalFillColor(layer, selector,
-        CAPOriginalArrowCaller(__builtin_return_address(0)) ? CAPMidnightBlue() : color);
+        CAPOriginalArrowCaller(__builtin_return_address(0)) ? CAPEngineArrowColor() : color);
 }
 
 %ctor {

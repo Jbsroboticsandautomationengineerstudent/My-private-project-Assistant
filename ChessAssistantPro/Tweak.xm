@@ -168,6 +168,11 @@ static double gMaiaTimePressureAlpha = 0.8;
 static double gMaiaTimePressureTau = 8.0;
 static double CAPMaiaClockTemperature(double T_base, double clockSec);
 
+struct CAPMaia3Top { int idx; double prob; };
+static BOOL gMaia3Capturing = NO;
+static CAPMaia3Top gMaia3Tops[3] = {};
+static int gMaia3TopCount = 0;
+
 static id<MLFeatureProvider> CAPONNXPredict(id<MLFeatureProvider> input, NSError **error) {
     OrtSession *session = CAPMaiaSession();
     if (!session) {
@@ -550,11 +555,6 @@ typedef NS_ENUM(NSInteger, CAPAutoEngine) {
 };
 
 static CAPAutoEngine CAPActiveEngine = CAPAutoEngineMaia;
-
-struct CAPMaia3Top { int idx; double prob; };
-static BOOL gMaia3Capturing = NO;
-static CAPMaia3Top gMaia3Tops[3] = {};
-static int gMaia3TopCount = 0;
 
 static NSString *lastObservedPosition = nil; // Main queue only.
 static NSString *cachedMaiaMove = nil, *cachedMaiaFEN = nil;
@@ -6072,11 +6072,6 @@ static int CAPMaia3SnapRating(int target) {
                               / kMaia3RatingStep) * kMaia3RatingStep;
 }
 
-struct CAPMaia3Move {
-    std::string uci;
-    double pct;
-};
-
 static std::string CAPMaia3DecodeIndex(int idx, BOOL blackToMove) {
     static const char files[] = "abcdefgh";
     static const char ranks[] = "12345678";
@@ -6104,56 +6099,6 @@ static std::string CAPMaia3DecodeIndex(int idx, BOOL blackToMove) {
         uci[4] = promos[piece];
     }
     return std::string(uci);
-}
-
-static BOOL CAPMaia3Query(const char *fen, std::vector<CAPMaia3Move> &topMoves) {
-    if (!originalMaiaGo) {
-        NSLog(@"[Maia3] MaiaGo not hooked, cannot query");
-        return NO;
-    }
-    int rating = (int)[[NSUserDefaults standardUserDefaults]
-                       integerForKey:kMaia3RatingKey];
-    if (rating < kMaia3RatingMin || rating > kMaia3RatingMax)
-        rating = kMaia3RatingDefault;
-    rating = CAPMaia3SnapRating(rating);
-
-    BOOL blackToMove = fen && strstr(fen, " b ") != nullptr;
-
-    gMaia3Capturing = YES;
-    gMaia3TopCount = 0;
-
-    __block BOOL gotResult = NO;
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    originalMaiaGo(fen, (uintptr_t)rating, (uintptr_t)rating,
-                   ^(MaiaResult result) {
-        gotResult = YES;
-        dispatch_semaphore_signal(sem);
-    });
-    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC));
-
-    gMaia3Capturing = NO;
-
-    if (!gotResult || gMaia3TopCount == 0) {
-        NSLog(@"[Maia3] ONNX inference returned no result");
-        return NO;
-    }
-
-    topMoves.clear();
-    for (int i = 0; i < gMaia3TopCount; i++) {
-        std::string uci = CAPMaia3DecodeIndex(gMaia3Tops[i].idx, blackToMove);
-        if (uci.size() >= 4)
-            topMoves.push_back({uci, gMaia3Tops[i].prob});
-    }
-
-    NSLog(@"[Maia3] ONNX rating=%d black=%d: %s %.1f%%, %s %.1f%%, %s %.1f%%",
-          rating, blackToMove,
-          topMoves.size() > 0 ? topMoves[0].uci.c_str() : "-",
-          topMoves.size() > 0 ? topMoves[0].pct * 100 : 0,
-          topMoves.size() > 1 ? topMoves[1].uci.c_str() : "-",
-          topMoves.size() > 1 ? topMoves[1].pct * 100 : 0,
-          topMoves.size() > 2 ? topMoves[2].uci.c_str() : "-",
-          topMoves.size() > 2 ? topMoves[2].pct * 100 : 0);
-    return topMoves.size() > 0;
 }
 
 static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
@@ -6203,25 +6148,41 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
     // JB-18 handles its own binary check internally (book moves work without binary)
     if (!position) { originalEngineGo(fen, arg1, arg2, arg3, forwarded); return; }
     if (useMaia3) {
-        dispatch_async(CAPEngineQueue(), ^{
+        if (!originalMaiaGo) {
+            originalEngineGo(fen, arg1, arg2, arg3, forwarded);
+            return;
+        }
+        int maia3Rating = (int)[[NSUserDefaults standardUserDefaults]
+                                integerForKey:kMaia3RatingKey];
+        if (maia3Rating < kMaia3RatingMin || maia3Rating > kMaia3RatingMax)
+            maia3Rating = kMaia3RatingDefault;
+        maia3Rating = CAPMaia3SnapRating(maia3Rating);
+        BOOL blackToMove = strstr(fen, " b ") != nullptr;
+
+        gMaia3Capturing = YES;
+        gMaia3TopCount = 0;
+        originalMaiaGo(fen, (uintptr_t)maia3Rating, (uintptr_t)maia3Rating,
+                       ^(MaiaResult result) {
+            gMaia3Capturing = NO;
             if (engineGeneration.load() != request) return;
-            std::vector<CAPMaia3Move> topMoves;
-            BOOL found = CAPMaia3Query(position.UTF8String, topMoves);
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (engineGeneration.load() != request) return;
-                if (!found || topMoves.empty()) {
-                    NSLog(@"[Maia3] No data, falling back to embedded engine");
-                    originalEngineGo(position.UTF8String, arg1, arg2, arg3, forwarded);
-                    return;
-                }
-                int count = (int)topMoves.size();
-                EngineLine lines[3] = {};
-                for (int i = 0; i < count && i < 3; i++) {
-                    strlcpy(lines[i].move, topMoves[i].uci.c_str(), sizeof(lines[i].move));
-                    lines[i].value = (int)(topMoves[i].pct * 1000);
-                }
-                forwarded(lines, count);
-            });
+            if (gMaia3TopCount == 0) {
+                originalEngineGo(position.UTF8String, arg1, arg2, arg3, forwarded);
+                return;
+            }
+            int count = std::min(gMaia3TopCount, 3);
+            EngineLine lines[3] = {};
+            for (int i = 0; i < count; i++) {
+                std::string uci = CAPMaia3DecodeIndex(gMaia3Tops[i].idx, blackToMove);
+                if (uci.size() >= 4)
+                    strlcpy(lines[i].move, uci.c_str(), sizeof(lines[i].move));
+                lines[i].value = (int)(gMaia3Tops[i].prob * 1000);
+            }
+            NSLog(@"[Maia3] rating=%d: %s %.1f%%, %s %.1f%%, %s %.1f%%",
+                  maia3Rating,
+                  count > 0 ? lines[0].move : "-", count > 0 ? gMaia3Tops[0].prob*100 : 0,
+                  count > 1 ? lines[1].move : "-", count > 1 ? gMaia3Tops[1].prob*100 : 0,
+                  count > 2 ? lines[2].move : "-", count > 2 ? gMaia3Tops[2].prob*100 : 0);
+            forwarded(lines, count);
         });
         return;
     }

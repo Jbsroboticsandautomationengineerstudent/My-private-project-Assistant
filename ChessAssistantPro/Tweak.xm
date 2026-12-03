@@ -6819,11 +6819,18 @@ typedef void (*CAPColorIMP)(CAShapeLayer *, SEL, CGColorRef);
 static CAPColorIMP originalStrokeColor = nullptr, originalFillColor = nullptr;
 static BOOL CAPOriginalArrowCaller(void *caller) {
     Dl_info info = {};
-    return caller && dladdr(caller, &info) && info.dli_fname &&
-           strstr(info.dli_fname, "/Chess.dylib");
+    if (!caller || !dladdr(caller, &info) || !info.dli_fname) return NO;
+    return strstr(info.dli_fname, "/Chess.dylib") ||
+           strstr(info.dli_fname, "/Chess.app/");
+}
+static BOOL CAPIsMaia3Active(void) {
+    if (CAPActiveEngine == CAPAutoEngineMaia3) return YES;
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    if ([d boolForKey:@"ChessAssist_UseMaia"]) return NO;
+    return [d integerForKey:kGodEngineKey] == 3;
 }
 static CGColorRef CAPEngineArrowColor(void) {
-    if (CAPActiveEngine == CAPAutoEngineMaia3)
+    if (CAPIsMaia3Active())
         return [UIColor colorWithRed:56.0/255.0 green:189.0/255.0 blue:248.0/255.0 alpha:1].CGColor;
     return [UIColor colorWithRed:25.0/255.0 green:25.0/255.0 blue:112.0/255.0 alpha:1].CGColor;
 }

@@ -6072,6 +6072,107 @@ static int CAPMaia3SnapRating(int target) {
                               / kMaia3RatingStep) * kMaia3RatingStep;
 }
 
+static void CAPMaia3TokenizeFEN(const char *fen, BOOL blackToMove, float tokens[64][96]) {
+    memset(tokens, 0, sizeof(float) * 64 * 96);
+    static const int pieceMap[128] = {
+        ['P'] = 1, ['N'] = 2, ['B'] = 3, ['R'] = 4, ['Q'] = 5, ['K'] = 6,
+        ['p'] = 7, ['n'] = 8, ['b'] = 9, ['r'] = 10, ['q'] = 11, ['k'] = 12
+    };
+    int board[64] = {};
+    int sq = 56;
+    for (const char *c = fen; *c && *c != ' '; c++) {
+        if (*c == '/') { sq -= 16; continue; }
+        if (*c >= '1' && *c <= '8') { sq += (*c - '0'); continue; }
+        if (sq >= 0 && sq < 64 && (unsigned char)*c < 128) board[sq] = pieceMap[(unsigned char)*c];
+        sq++;
+    }
+    float boardPlane[64][12] = {};
+    for (int s = 0; s < 64; s++) {
+        int p = board[s];
+        if (!p) continue;
+        BOOL isBlack = (p >= 7);
+        int type = isBlack ? p - 6 : p;
+        int src = s;
+        if (blackToMove) {
+            src = s ^ 56;
+            isBlack = !isBlack;
+        }
+        boardPlane[src][(type - 1) + (isBlack ? 6 : 0)] = 1.0f;
+    }
+    for (int s = 0; s < 64; s++)
+        for (int h = 0; h < 8; h++)
+            memcpy(&tokens[s][h * 12], boardPlane[s], sizeof(float) * 12);
+}
+
+struct CAPMaia3Result { int indices[3]; double probs[3]; int count; };
+static CAPMaia3Result CAPMaia3DirectONNX(const char *fen, int rating) {
+    CAPMaia3Result result = {};
+    OrtSession *session = CAPMaiaSession();
+    if (!session) return result;
+    BOOL blackToMove = strstr(fen, " b ") != nullptr;
+    float tokens[64][96];
+    CAPMaia3TokenizeFEN(fen, blackToMove, tokens);
+    int32_t selfElo = (int32_t)rating, oppoElo = (int32_t)rating;
+
+    const OrtApi *api = CAPOrt();
+    OrtMemoryInfo *memory = nullptr;
+    OrtValue *values[3] = {};
+    OrtValue *outputs[2] = {};
+    const char *inputNames[] = {"tokens", "self_elo", "oppo_elo"};
+    const char *outputNames[] = {"logits_move", "logits_value"};
+    const int64_t tokenShape[] = {1, 64, 96};
+    const int64_t eloShape[] = {1};
+    if (!CAPOrtOK(api->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &memory), nullptr)) goto done;
+    if (!CAPOrtOK(api->CreateTensorWithDataAsOrtValue(memory, tokens, sizeof(tokens), tokenShape, 3,
+                                                      ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &values[0]), nullptr)) goto done;
+    if (!CAPOrtOK(api->CreateTensorWithDataAsOrtValue(memory, &selfElo, sizeof(selfElo), eloShape, 1,
+                                                      ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32, &values[1]), nullptr)) goto done;
+    if (!CAPOrtOK(api->CreateTensorWithDataAsOrtValue(memory, &oppoElo, sizeof(oppoElo), eloShape, 1,
+                                                      ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32, &values[2]), nullptr)) goto done;
+    if (!CAPOrtOK(api->Run(session, nullptr, inputNames, (const OrtValue *const *)values, 3,
+                           outputNames, 2, outputs), nullptr)) goto done;
+    {
+        void *data = nullptr;
+        size_t count = 0;
+        OrtTensorTypeAndShapeInfo *info = nullptr;
+        if (CAPOrtOK(api->GetTensorTypeAndShape(outputs[0], &info), nullptr) &&
+            CAPOrtOK(api->GetTensorShapeElementCount(info, &count), nullptr) &&
+            count == 4352 &&
+            CAPOrtOK(api->GetTensorMutableData(outputs[0], &data), nullptr)) {
+            float *logits = (float *)data;
+            float maxL = -1e30f;
+            for (size_t j = 0; j < 4352; j++) if (logits[j] > maxL) maxL = logits[j];
+            double sumExp = 0;
+            for (size_t j = 0; j < 4352; j++) sumExp += std::exp((double)(logits[j] - maxL));
+            int indices[3] = {-1, -1, -1};
+            double probs[3] = {0, 0, 0};
+            for (size_t j = 0; j < 4352; j++) {
+                double p = std::exp((double)(logits[j] - maxL)) / sumExp;
+                for (int k = 0; k < 3; k++) {
+                    if (p > probs[k]) {
+                        for (int m = 2; m > k; m--) { indices[m] = indices[m-1]; probs[m] = probs[m-1]; }
+                        indices[k] = (int)j; probs[k] = p;
+                        break;
+                    }
+                }
+            }
+            for (int k = 0; k < 3; k++) {
+                if (indices[k] >= 0 && probs[k] > 0.01) {
+                    result.indices[result.count] = indices[k];
+                    result.probs[result.count] = probs[k];
+                    result.count++;
+                }
+            }
+        }
+        if (info) api->ReleaseTensorTypeAndShapeInfo(info);
+    }
+done:
+    if (memory) api->ReleaseMemoryInfo(memory);
+    for (int i = 0; i < 3; i++) if (values[i]) api->ReleaseValue(values[i]);
+    for (int i = 0; i < 2; i++) if (outputs[i]) api->ReleaseValue(outputs[i]);
+    return result;
+}
+
 static std::string CAPMaia3DecodeIndex(int idx, BOOL blackToMove) {
     static const char files[] = "abcdefgh";
     static const char ranks[] = "12345678";
@@ -6148,7 +6249,7 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
     // JB-18 handles its own binary check internally (book moves work without binary)
     if (!position) { originalEngineGo(fen, arg1, arg2, arg3, forwarded); return; }
     if (useMaia3) {
-        if (!originalMaiaGo) {
+        if (!CAPMaiaSession()) {
             originalEngineGo(fen, arg1, arg2, arg3, forwarded);
             return;
         }
@@ -6158,31 +6259,28 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
             maia3Rating = kMaia3RatingDefault;
         maia3Rating = CAPMaia3SnapRating(maia3Rating);
         BOOL blackToMove = strstr(fen, " b ") != nullptr;
-
-        gMaia3Capturing = YES;
-        gMaia3TopCount = 0;
-        originalMaiaGo(fen, (uintptr_t)maia3Rating, (uintptr_t)maia3Rating,
-                       ^(MaiaResult result) {
-            gMaia3Capturing = NO;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
             if (engineGeneration.load() != request) return;
-            if (gMaia3TopCount == 0) {
-                originalEngineGo(position.UTF8String, arg1, arg2, arg3, forwarded);
+            CAPMaia3Result r = CAPMaia3DirectONNX(fen, maia3Rating);
+            if (r.count == 0) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    originalEngineGo(position.UTF8String, arg1, arg2, arg3, forwarded);
+                });
                 return;
             }
-            int count = std::min(gMaia3TopCount, 3);
             EngineLine lines[3] = {};
-            for (int i = 0; i < count; i++) {
-                std::string uci = CAPMaia3DecodeIndex(gMaia3Tops[i].idx, blackToMove);
+            for (int i = 0; i < r.count; i++) {
+                std::string uci = CAPMaia3DecodeIndex(r.indices[i], blackToMove);
                 if (uci.size() >= 4)
                     strlcpy(lines[i].move, uci.c_str(), sizeof(lines[i].move));
-                lines[i].value = (int)(gMaia3Tops[i].prob * 1000);
+                lines[i].value = (int)(r.probs[i] * 1000);
             }
-            NSLog(@"[Maia3] rating=%d: %s %.1f%%, %s %.1f%%, %s %.1f%%",
+            NSLog(@"[Maia3-direct] rating=%d: %s %.1f%%, %s %.1f%%, %s %.1f%%",
                   maia3Rating,
-                  count > 0 ? lines[0].move : "-", count > 0 ? gMaia3Tops[0].prob*100 : 0,
-                  count > 1 ? lines[1].move : "-", count > 1 ? gMaia3Tops[1].prob*100 : 0,
-                  count > 2 ? lines[2].move : "-", count > 2 ? gMaia3Tops[2].prob*100 : 0);
-            forwarded(lines, count);
+                  r.count > 0 ? lines[0].move : "-", r.count > 0 ? r.probs[0]*100 : 0,
+                  r.count > 1 ? lines[1].move : "-", r.count > 1 ? r.probs[1]*100 : 0,
+                  r.count > 2 ? lines[2].move : "-", r.count > 2 ? r.probs[2]*100 : 0);
+            forwarded(lines, r.count);
         });
         return;
     }

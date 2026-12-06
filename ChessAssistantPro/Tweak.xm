@@ -2546,6 +2546,18 @@ typedef struct {
     double betaB;                  // Beta distribution shape β
     double cauchyGamma;            // Cauchy scale for heavy-tail injection
     int    chaosMoveCtr;           // move counter for chaos sequencing
+    // Detection governor: running stats matching chesscheatdetector.com features
+    int    dgScoredMoves;          // non-excluded moves played
+    int    dgTop1Count;            // times we picked the MultiPV #1 move
+    double dgCplSum;               // cumulative centipawn loss
+    int    dgBlunderCount;         // moves with 100+ centipawn loss
+    int    dgCriticalCount;        // critical positions (best move gains 50+ cp over 2nd)
+    int    dgCriticalTop1;         // critical positions where we picked #1
+    // Per-game randomized detection targets (from chesscheatdetector baselines)
+    double dgTargetTop1Rate;       // target engine-match rate (~0.30-0.40)
+    double dgTargetCplMean;        // target avg centipawn loss (~40-70)
+    double dgTargetBlunderRate;    // target blunder rate (~0.10-0.22)
+    double dgTargetCriticalRate;   // target critical accuracy (~0.45-0.65)
 } HEState;
 
 
@@ -2671,6 +2683,22 @@ static void HECoreNewGame(int playingWhite, int elo) {
         HES.gameOpeningBoost     = HEFrand() * 15.0 * (0.5 + 0.5 * eloScale);
         HES.gameEndgameDecay     = HEFrand() * 10.0 * (1.0 - 0.4 * eloScale);
         HES.sessionAccDecay      = 0.01 + HEFrand() * 0.02;
+    }
+
+    // Detection governor: per-game randomized targets from chesscheatdetector baselines
+    // Human medians: top1_rate=33%, cpl_mean=57, blunder_rate=18%, critical_top1=56%
+    HES.dgScoredMoves = 0;
+    HES.dgTop1Count = 0;
+    HES.dgCplSum = 0;
+    HES.dgBlunderCount = 0;
+    HES.dgCriticalCount = 0;
+    HES.dgCriticalTop1 = 0;
+    {
+        double eloFrac = std::max(0.0, std::min(1.0, (elo - 800.0) / 2400.0));
+        HES.dgTargetTop1Rate    = 0.28 + 0.12 * eloFrac + HEFrand() * 0.08;
+        HES.dgTargetCplMean     = 65.0 - 30.0 * eloFrac + HEFrand() * 15.0;
+        HES.dgTargetBlunderRate = 0.20 - 0.12 * eloFrac + HEFrand() * 0.06;
+        HES.dgTargetCriticalRate= 0.45 + 0.20 * eloFrac + HEFrand() * 0.10;
     }
 
     // Advanced stochastic chaos initialization — unique per game
@@ -4305,6 +4333,20 @@ static const char *HECoreChooseMove(const char *fen, int ply, int elo) {
     double effectiveLapse = HEHP.lapseRate * HES.gameLapseMult * (0.85 + HEFrand() * 0.30);
     selectedLaw = HEApplyLapse(selectedLaw, law.p, winLoss, effectiveLapse);
 
+    // Wire gameTopMoveAvoid: suppress the engine #1 probability pre-pick
+    if (n > 1 && HES.gameTopMoveAvoid > 0.01 && HEFrand() < HES.gameTopMoveAvoid) {
+        selectedLaw[0] *= (0.25 + HEFrand() * 0.35);
+        selectedLaw = HEMath::normalize(selectedLaw);
+    }
+    // Wire gameCriticalMissRate: in critical positions, suppress #1 pre-pick
+    {
+        bool prePickCritical = (n >= 2 && (HEL[0].cp - HEL[1].cp) >= 50);
+        if (prePickCritical && HEFrand() < HES.gameCriticalMissRate) {
+            selectedLaw[0] *= (0.15 + HEFrand() * 0.30);
+            selectedLaw = HEMath::normalize(selectedLaw);
+        }
+    }
+
     // All post-selection distribution layers removed:
     // Momentum, human moments, CPL fat-tail, phase noise, dirty blunders,
     // beginner patterns, worst-candidate, top-move avoidance, critical-position
@@ -4318,16 +4360,124 @@ static const char *HECoreChooseMove(const char *fen, int ply, int elo) {
 
     int k=HEPick(selectedLaw.data(),n);
     if(k<0)k=0;
+
+    // Detection governor: adjust picked move to stay within chesscheatdetector
+    // human baselines. Tracks running top1_rate, cpl_mean, blunder_rate, and
+    // critical_top1_rate against per-game randomized targets.
+    if (n > 1 && HES.dgScoredMoves >= 4) {
+        int cpLoss = std::max(0, HEL[0].cp - HEL[k].cp);
+        bool isTop1 = (k == 0);
+        bool isCritical = (n >= 2 && (HEL[0].cp - HEL[1].cp) >= 50);
+        double projTop1 = (double)(HES.dgTop1Count + (isTop1?1:0)) / (HES.dgScoredMoves + 1);
+        double projCpl  = (HES.dgCplSum + cpLoss) / (HES.dgScoredMoves + 1);
+
+        // Top1 rate governor: if running rate exceeds target, dodge engine #1
+        if (isTop1 && projTop1 > HES.dgTargetTop1Rate + 0.03
+            && HEFrand() < 0.65 + 0.25 * std::min(1.0, (projTop1 - HES.dgTargetTop1Rate) / 0.15)) {
+            double best2 = 0; int alt = -1;
+            for (int i = 1; i < n; i++) {
+                if (selectedLaw[i] > best2 && winLoss[i] < 25.0) {
+                    best2 = selectedLaw[i]; alt = i;
+                }
+            }
+            if (alt >= 0) {
+                NSLog(@"[ChessAssistantPro] DG: top1 override %s→%s (rate %.1f%% > target %.1f%%)",
+                      HEL[k].move, HEL[alt].move, projTop1*100, HES.dgTargetTop1Rate*100);
+                k = alt;
+            }
+        }
+
+        // CPL governor: if running cpl is too low, prefer a move with more loss
+        cpLoss = std::max(0, HEL[0].cp - HEL[k].cp);
+        projCpl = (HES.dgCplSum + cpLoss) / (HES.dgScoredMoves + 1);
+        if (projCpl < HES.dgTargetCplMean * 0.55
+            && HEFrand() < 0.40 + 0.30 * std::min(1.0, (HES.dgTargetCplMean * 0.55 - projCpl) / 20.0)) {
+            int bestInaccK = -1;
+            double bestInaccP = 0;
+            for (int i = 1; i < n; i++) {
+                int altCpl = std::max(0, HEL[0].cp - HEL[i].cp);
+                if (altCpl >= 20 && altCpl <= 120 && selectedLaw[i] > bestInaccP) {
+                    bestInaccP = selectedLaw[i]; bestInaccK = i;
+                }
+            }
+            if (bestInaccK >= 0) {
+                NSLog(@"[ChessAssistantPro] DG: cpl boost %s→%s (cpl %.0f < target %.0f)",
+                      HEL[k].move, HEL[bestInaccK].move, projCpl, HES.dgTargetCplMean*0.55);
+                k = bestInaccK;
+            }
+        }
+
+        // Blunder injection: if no blunders after 15+ moves, inject one stochastically
+        if (HES.dgScoredMoves >= 15 && HES.dgBlunderCount == 0
+            && HEFrand() < HES.dgTargetBlunderRate * 0.6) {
+            int blK = -1;
+            for (int i = n - 1; i >= 1; i--) {
+                int altCpl = std::max(0, HEL[0].cp - HEL[i].cp);
+                if (altCpl >= 100 && altCpl <= 280 && winLoss[i] < 35.0) {
+                    blK = i; break;
+                }
+            }
+            if (blK >= 0) {
+                NSLog(@"[ChessAssistantPro] DG: blunder inject %s→%s (%dcp) at move %d",
+                      HEL[k].move, HEL[blK].move, HEL[0].cp - HEL[blK].cp, HES.dgScoredMoves);
+                k = blK;
+            }
+        }
+
+        // Critical position governor: miss the best move sometimes
+        isCritical = (n >= 2 && (HEL[0].cp - HEL[1].cp) >= 50);
+        if (isCritical && k == 0 && HES.dgCriticalCount >= 2) {
+            double projCritRate = (double)(HES.dgCriticalTop1 + 1) / (HES.dgCriticalCount + 1);
+            if (projCritRate > HES.dgTargetCriticalRate + 0.08
+                && HEFrand() < 0.55 + 0.30 * std::min(1.0, (projCritRate - HES.dgTargetCriticalRate) / 0.20)) {
+                if (winLoss[1] < 20.0) {
+                    NSLog(@"[ChessAssistantPro] DG: critical miss %s→%s (crit rate %.0f%% > target %.0f%%)",
+                          HEL[0].move, HEL[1].move, projCritRate*100, HES.dgTargetCriticalRate*100);
+                    k = 1;
+                }
+            }
+        }
+
+        // Update detection governor stats
+        {
+            int finalCpl = std::max(0, HEL[0].cp - HEL[k].cp);
+            HES.dgScoredMoves++;
+            HES.dgTop1Count += (k == 0) ? 1 : 0;
+            HES.dgCplSum += finalCpl;
+            HES.dgBlunderCount += (finalCpl >= 100) ? 1 : 0;
+            if (isCritical) {
+                HES.dgCriticalCount++;
+                HES.dgCriticalTop1 += (k == 0) ? 1 : 0;
+            }
+        }
+    } else {
+        // Still accumulating — just track stats without overriding
+        int cpLoss = std::max(0, HEL[0].cp - HEL[k].cp);
+        bool isCritical = (n >= 2 && (HEL[0].cp - HEL[1].cp) >= 50);
+        HES.dgScoredMoves++;
+        HES.dgTop1Count += (k == 0) ? 1 : 0;
+        HES.dgCplSum += cpLoss;
+        HES.dgBlunderCount += (cpLoss >= 100) ? 1 : 0;
+        if (isCritical) {
+            HES.dgCriticalCount++;
+            HES.dgCriticalTop1 += (k == 0) ? 1 : 0;
+        }
+    }
+
     {
         int pickedClass = HEClassOf(winLoss[k]);
         if (pickedClass == HES.lastMoveClass) HES.consecutiveSameClass++;
         else HES.consecutiveSameClass = 1;
         HES.lastMoveClass = pickedClass;
     }
-    NSLog(@"[ChessAssistantPro] Human choice ELO=%d ply=%d depth=%d candidates=%d classes=%d/%d/%d/%d/%d picked=%d loss=%.1fpp attn=%.2f drift=%.3f eta=%.3f",
+    NSLog(@"[ChessAssistantPro] Human choice ELO=%d ply=%d depth=%d candidates=%d classes=%d/%d/%d/%d/%d picked=%d loss=%.1fpp attn=%.2f drift=%.3f eta=%.3f dg:top1=%.0f%%/%.0f%% cpl=%.0f/%.0f bl=%d crit=%.0f%%/%.0f%%",
           elo,ply,chosenDepth,n,available[0],available[1],available[2],
           available[3],available[4],HEClassOf(winLoss[k]),winLoss[k],
-          HES.attentionFocused,driftMult,etaShift);
+          HES.attentionFocused,driftMult,etaShift,
+          HES.dgScoredMoves>0?(double)HES.dgTop1Count/HES.dgScoredMoves*100:0, HES.dgTargetTop1Rate*100,
+          HES.dgScoredMoves>0?HES.dgCplSum/HES.dgScoredMoves:0, HES.dgTargetCplMean,
+          HES.dgBlunderCount,
+          HES.dgCriticalCount>0?(double)HES.dgCriticalTop1/HES.dgCriticalCount*100:0, HES.dgTargetCriticalRate*100);
     if(opportunity&&k!=0){HES.misses++;HES.missStreak++;}
     else if(opportunity)HES.missStreak=0;
 

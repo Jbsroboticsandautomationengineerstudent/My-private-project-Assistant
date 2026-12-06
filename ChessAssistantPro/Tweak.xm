@@ -4362,8 +4362,20 @@ static const char *HECoreChooseMove(const char *fen, int ply, int elo) {
     if(k<0)k=0;
 
     // Detection governor: adjust picked move to stay within chesscheatdetector
-    // human baselines. Tracks running top1_rate, cpl_mean, blunder_rate, and
-    // critical_top1_rate against per-game randomized targets.
+    // human baselines. All CP ranges scale with ELO for every ELO setting.
+    {
+        double dgEloFrac = std::max(0.0, std::min(1.0, (elo - 800.0) / 2400.0));
+        int heDodgeMinCp = (int)(30 - 15 * dgEloFrac);
+        int heDodgeMaxCp = (int)(120 - 60 * dgEloFrac);
+        int heInaccMinCp = (int)(25 - 10 * dgEloFrac);
+        int heInaccMaxCp = (int)(150 - 60 * dgEloFrac);
+        int heBlundMinCp = (int)(80 - 30 * dgEloFrac);
+        int heBlundMaxCp = (int)(350 - 150 * dgEloFrac);
+        int heCritMinCp  = (int)(40 - 20 * dgEloFrac);
+        int heCritMaxCp  = (int)(180 - 80 * dgEloFrac);
+        int heCplFloorCp = (int)(40 - 15 * dgEloFrac);
+        int heCplCeilCp  = (int)(130 - 50 * dgEloFrac);
+
     if (n > 1 && HES.dgScoredMoves >= 2) {
         int cpLoss = std::max(0, HEL[0].cp - HEL[k].cp);
         bool isTop1 = (k == 0);
@@ -4371,69 +4383,109 @@ static const char *HECoreChooseMove(const char *fen, int ply, int elo) {
         double projTop1 = (double)(HES.dgTop1Count + (isTop1?1:0)) / (HES.dgScoredMoves + 1);
         double projCpl  = (HES.dgCplSum + cpLoss) / (HES.dgScoredMoves + 1);
 
-        // Top1 rate governor: if running rate exceeds target, dodge engine #1
+        // Top1 rate governor: dodge engine #1 with a move that has real CPL
         if (isTop1 && projTop1 > HES.dgTargetTop1Rate
-            && HEFrand() < 0.60 + 0.25 * std::min(1.0, (projTop1 - HES.dgTargetTop1Rate) / 0.12)) {
-            double best2 = 0; int alt = -1;
+            && HEFrand() < 0.80 + 0.15 * std::min(1.0, (projTop1 - HES.dgTargetTop1Rate) / 0.08)) {
+            int alt = -1;
             for (int i = 1; i < n; i++) {
-                if (selectedLaw[i] > best2 && winLoss[i] < 15.0) {
-                    best2 = selectedLaw[i]; alt = i;
+                int altCpl = std::max(0, HEL[0].cp - HEL[i].cp);
+                if (altCpl >= heDodgeMinCp && altCpl <= heDodgeMaxCp && winLoss[i] < 20.0) {
+                    alt = i; break;
+                }
+            }
+            if (alt < 0) {
+                for (int i = 1; i < n; i++) {
+                    int altCpl = std::max(0, HEL[0].cp - HEL[i].cp);
+                    if (altCpl > 0 && altCpl <= heDodgeMaxCp * 2 && winLoss[i] < 25.0) {
+                        alt = i; break;
+                    }
                 }
             }
             if (alt >= 0) {
-                NSLog(@"[ChessAssistantPro] DG: top1 override %s→%s (rate %.1f%% > target %.1f%%)",
-                      HEL[k].move, HEL[alt].move, projTop1*100, HES.dgTargetTop1Rate*100);
+                NSLog(@"[ChessAssistantPro] DG: top1 override %s→%s (%dcp, rate %.1f%% > target %.1f%%)",
+                      HEL[k].move, HEL[alt].move, HEL[0].cp - HEL[alt].cp, projTop1*100, HES.dgTargetTop1Rate*100);
                 k = alt;
             }
         }
 
-        // CPL governor: if running cpl is too low, prefer a small inaccuracy
+        // CPL governor: force inaccuracy when running CPL too low
         cpLoss = std::max(0, HEL[0].cp - HEL[k].cp);
         projCpl = (HES.dgCplSum + cpLoss) / (HES.dgScoredMoves + 1);
-        if (projCpl < HES.dgTargetCplMean * 0.65
-            && HEFrand() < 0.45 + 0.30 * std::min(1.0, (HES.dgTargetCplMean * 0.65 - projCpl) / 12.0)) {
+        if (projCpl < HES.dgTargetCplMean * 0.80
+            && HEFrand() < 0.65 + 0.25 * std::min(1.0, (HES.dgTargetCplMean * 0.80 - projCpl) / 10.0)) {
             int bestInaccK = -1;
             double bestInaccP = 0;
             for (int i = 1; i < n; i++) {
                 int altCpl = std::max(0, HEL[0].cp - HEL[i].cp);
-                if (altCpl >= 10 && altCpl <= 50 && selectedLaw[i] > bestInaccP) {
+                if (altCpl >= heInaccMinCp && altCpl <= heInaccMaxCp && selectedLaw[i] > bestInaccP) {
                     bestInaccP = selectedLaw[i]; bestInaccK = i;
                 }
             }
             if (bestInaccK >= 0) {
-                NSLog(@"[ChessAssistantPro] DG: cpl boost %s→%s (cpl %.0f < target %.0f)",
-                      HEL[k].move, HEL[bestInaccK].move, projCpl, HES.dgTargetCplMean*0.65);
+                NSLog(@"[ChessAssistantPro] DG: cpl boost %s→%s (%dcp, cpl %.0f < target*0.80 %.0f)",
+                      HEL[k].move, HEL[bestInaccK].move, HEL[0].cp - HEL[bestInaccK].cp, projCpl, HES.dgTargetCplMean*0.80);
                 k = bestInaccK;
             }
         }
 
-        // Blunder injection: if no blunders after 15+ moves, inject mild one
-        if (HES.dgScoredMoves >= 15 && HES.dgBlunderCount == 0
-            && HEFrand() < HES.dgTargetBlunderRate * 0.6) {
-            int blK = -1;
-            for (int i = n - 1; i >= 1; i--) {
-                int altCpl = std::max(0, HEL[0].cp - HEL[i].cp);
-                if (altCpl >= 60 && altCpl <= 150 && winLoss[i] < 25.0) {
-                    blK = i; break;
+        // Blunder injection: after 8+ clean moves
+        if (HES.dgScoredMoves >= 8 && HES.dgBlunderCount == 0) {
+            double blunderP = HES.dgTargetBlunderRate * 1.2;
+            if (HES.dgScoredMoves >= 12) blunderP *= 1.5;
+            if (HEFrand() < blunderP) {
+                int blK = -1;
+                for (int i = n - 1; i >= 1; i--) {
+                    int altCpl = std::max(0, HEL[0].cp - HEL[i].cp);
+                    if (altCpl >= heBlundMinCp && altCpl <= heBlundMaxCp && winLoss[i] < 30.0) {
+                        blK = i; break;
+                    }
                 }
-            }
-            if (blK >= 0) {
-                NSLog(@"[ChessAssistantPro] DG: blunder inject %s→%s (%dcp) at move %d",
-                      HEL[k].move, HEL[blK].move, HEL[0].cp - HEL[blK].cp, HES.dgScoredMoves);
-                k = blK;
+                if (blK >= 0) {
+                    NSLog(@"[ChessAssistantPro] DG: blunder inject %s→%s (%dcp) at move %d",
+                          HEL[k].move, HEL[blK].move, HEL[0].cp - HEL[blK].cp, HES.dgScoredMoves);
+                    k = blK;
+                }
             }
         }
 
-        // Critical position governor: miss the best move sometimes
+        // Critical position governor: miss best in critical positions
         isCritical = (n >= 2 && (HEL[0].cp - HEL[1].cp) >= 50);
         if (isCritical && k == 0 && HES.dgCriticalCount >= 1) {
             double projCritRate = (double)(HES.dgCriticalTop1 + 1) / (HES.dgCriticalCount + 1);
             if (projCritRate > HES.dgTargetCriticalRate
-                && HEFrand() < 0.50 + 0.30 * std::min(1.0, (projCritRate - HES.dgTargetCriticalRate) / 0.15)) {
-                if (winLoss[1] < 15.0) {
-                    NSLog(@"[ChessAssistantPro] DG: critical miss %s→%s (crit rate %.0f%% > target %.0f%%)",
-                          HEL[0].move, HEL[1].move, projCritRate*100, HES.dgTargetCriticalRate*100);
-                    k = 1;
+                && HEFrand() < 0.70 + 0.25 * std::min(1.0, (projCritRate - HES.dgTargetCriticalRate) / 0.12)) {
+                int missK = -1;
+                for (int i = 1; i < n; i++) {
+                    int altCpl = std::max(0, HEL[0].cp - HEL[i].cp);
+                    if (altCpl >= heCritMinCp && altCpl <= heCritMaxCp && winLoss[i] < 20.0) {
+                        missK = i; break;
+                    }
+                }
+                if (missK < 0 && winLoss[1] < 20.0) missK = 1;
+                if (missK >= 0) {
+                    NSLog(@"[ChessAssistantPro] DG: critical miss %s→%s (%dcp, crit rate %.0f%% > target %.0f%%)",
+                          HEL[0].move, HEL[missK].move, HEL[0].cp - HEL[missK].cp, projCritRate*100, HES.dgTargetCriticalRate*100);
+                    k = missK;
+                }
+            }
+        }
+
+        // CPL floor: if running CPL is too clean, force inaccuracy
+        if (HES.dgScoredMoves >= 5) {
+            double curCpl = HES.dgCplSum / HES.dgScoredMoves;
+            double cplFloorThresh = 15.0 + 10.0 * (1.0 - dgEloFrac);
+            if (curCpl < cplFloorThresh && HEFrand() < 0.75) {
+                int floorK = -1;
+                for (int i = 1; i < n; i++) {
+                    int altCpl = std::max(0, HEL[0].cp - HEL[i].cp);
+                    if (altCpl >= heCplFloorCp && altCpl <= heCplCeilCp && winLoss[i] < 25.0) {
+                        floorK = i; break;
+                    }
+                }
+                if (floorK >= 0) {
+                    NSLog(@"[ChessAssistantPro] DG: CPL floor %s→%s (%dcp, running cpl=%.0f < %.0f)",
+                          HEL[k].move, HEL[floorK].move, HEL[0].cp - HEL[floorK].cp, curCpl, cplFloorThresh);
+                    k = floorK;
                 }
             }
         }
@@ -4463,6 +4515,7 @@ static const char *HECoreChooseMove(const char *fen, int ply, int elo) {
             HES.dgCriticalTop1 += (k == 0) ? 1 : 0;
         }
     }
+    } // dgEloFrac scope
 
     {
         int pickedClass = HEClassOf(winLoss[k]);
@@ -6141,13 +6194,21 @@ done:
     }
 
     // Boltzmann selection with personality + instinct + brain + bait + memory
+    // ELO-scaled window: humans at all levels consider imperfect moves
+    // Low ELO: wide natural window already. High ELO: widen to at least 80cp
+    double eloFrac = std::max(0.0, std::min(1.0, (elo - 800.0) / 2400.0));
+    int dgMinWindow = (int)(120 - 40 * eloFrac); // 120cp at 800, 80cp at 3200
+    int dgWindow = std::max(ep.window, dgMinWindow + (int)(arc4random_uniform(30)));
     double tau = (0.08 + 0.04 * jb18.moodAlpha[2]) * JB18BrainTauMult(elo);
+    // ELO-scaled tau floor: low ELO = more variation, high ELO = still some
+    double tauFloor = 0.10 - 0.04 * eloFrac; // 0.10 at 800, 0.06 at 3200
+    if (tau < tauFloor) tau = tauFloor + ((double)arc4random() / UINT32_MAX) * 0.03;
     double brainA = JB18BrainAmplitude(elo);
     double brainRisk = JB18BrainRisk(elo);
 
     std::vector<std::pair<std::string, double>> eligible;
     for (auto &mv : scoredMoves) {
-        if (mv.second >= bestScoreVal - ep.window)
+        if (mv.second >= bestScoreVal - dgWindow)
             eligible.push_back({mv.first, (double)mv.second});
     }
     if (eligible.size() <= 1 || tau < 0.001) {
@@ -6231,6 +6292,7 @@ done:
     }
 
     // Detection governor: post-pick override to match chesscheatdetector human baselines
+    // All CP ranges and probabilities scale with ELO (eloFrac computed above)
     if (scoredMoves.size() >= 2 && jb18.dgScoredMoves >= 2) {
         bool isTop1 = (bestMove == scoredMoves[0].first);
         int pickedScore = 0;
@@ -6241,31 +6303,56 @@ done:
         bool isCritical = (scoredMoves.size() >= 2 &&
                            (scoredMoves[0].second - scoredMoves[1].second) >= 50);
 
-        // Axis 1: Top1 rate — dodge engine #1 when running rate exceeds target
+        // ELO-scaled CP ranges: low ELO = bigger mistakes, high ELO = smaller but present
+        int dodgeMinCp  = (int)(30 - 15 * eloFrac);  // 30cp at 800, 15cp at 3200
+        int dodgeMaxCp  = (int)(120 - 60 * eloFrac);  // 120cp at 800, 60cp at 3200
+        int inaccMinCp  = (int)(25 - 10 * eloFrac);  // 25cp at 800, 15cp at 3200
+        int inaccMaxCp  = (int)(150 - 60 * eloFrac);  // 150cp at 800, 90cp at 3200
+        int blundMinCp  = (int)(80 - 30 * eloFrac);   // 80cp at 800, 50cp at 3200
+        int blundMaxCp  = (int)(350 - 150 * eloFrac);  // 350cp at 800, 200cp at 3200
+        int critMinCp   = (int)(40 - 20 * eloFrac);   // 40cp at 800, 20cp at 3200
+        int critMaxCp   = (int)(180 - 80 * eloFrac);   // 180cp at 800, 100cp at 3200
+        int cplFloorCp  = (int)(40 - 15 * eloFrac);   // 40cp at 800, 25cp at 3200
+        int cplCeilCp   = (int)(130 - 50 * eloFrac);   // 130cp at 800, 80cp at 3200
+
+        // Axis 1: Top1 rate — dodge engine #1 with a move that has real CPL
         double projTop1 = (double)(jb18.dgTop1Count + (isTop1?1:0)) / (jb18.dgScoredMoves + 1);
         if (isTop1 && projTop1 > jb18.dgTargetTop1Rate) {
-            double overP = 0.60 + 0.25 * std::min(1.0, (projTop1 - jb18.dgTargetTop1Rate) / 0.12);
-            if ((double)arc4random() / UINT32_MAX < overP && scoredMoves.size() >= 2) {
-                size_t alt = 1;
-                std::string oldMove = bestMove;
-                bestMove = scoredMoves[alt].first;
-                pickedScore = scoredMoves[alt].second;
-                cpLoss = std::max(0, bestScoreVal - pickedScore);
-                isTop1 = false;
-                NSLog(@"[JB-18] DG: top1 dodge %s→%s (proj %.0f%% > target %.0f%%)",
-                      oldMove.c_str(), bestMove.c_str(), projTop1*100, jb18.dgTargetTop1Rate*100);
+            double overP = 0.80 + 0.15 * std::min(1.0, (projTop1 - jb18.dgTargetTop1Rate) / 0.08);
+            if ((double)arc4random() / UINT32_MAX < overP) {
+                int alt = -1;
+                for (size_t i = 1; i < scoredMoves.size(); i++) {
+                    int loss = bestScoreVal - scoredMoves[i].second;
+                    if (loss >= dodgeMinCp && loss <= dodgeMaxCp) { alt = (int)i; break; }
+                }
+                if (alt < 0) {
+                    for (size_t i = 1; i < scoredMoves.size(); i++) {
+                        int loss = bestScoreVal - scoredMoves[i].second;
+                        if (loss > 0 && loss <= dodgeMaxCp * 2) { alt = (int)i; break; }
+                    }
+                }
+                if (alt < 0 && scoredMoves.size() >= 2) alt = 1;
+                if (alt >= 0) {
+                    std::string oldMove = bestMove;
+                    bestMove = scoredMoves[alt].first;
+                    pickedScore = scoredMoves[alt].second;
+                    cpLoss = std::max(0, bestScoreVal - pickedScore);
+                    isTop1 = false;
+                    NSLog(@"[JB-18] DG: top1 dodge %s→%s (%dcp, proj %.0f%% > target %.0f%%)",
+                          oldMove.c_str(), bestMove.c_str(), cpLoss, projTop1*100, jb18.dgTargetTop1Rate*100);
+                }
             }
         }
 
-        // Axis 2: CPL — small inaccuracy when running CPL too low
+        // Axis 2: CPL — force inaccuracy when running CPL too low
         double projCpl = (jb18.dgCplSum + cpLoss) / (jb18.dgScoredMoves + 1);
-        if (projCpl < jb18.dgTargetCplMean * 0.65) {
-            double inaccP = 0.45 + 0.30 * std::min(1.0, (jb18.dgTargetCplMean * 0.65 - projCpl) / 12.0);
+        if (projCpl < jb18.dgTargetCplMean * 0.80) {
+            double inaccP = 0.65 + 0.25 * std::min(1.0, (jb18.dgTargetCplMean * 0.80 - projCpl) / 10.0);
             if ((double)arc4random() / UINT32_MAX < inaccP) {
                 int bestInaccIdx = -1;
                 for (size_t i = 1; i < scoredMoves.size(); i++) {
                     int loss = bestScoreVal - scoredMoves[i].second;
-                    if (loss >= 10 && loss <= 50) { bestInaccIdx = (int)i; break; }
+                    if (loss >= inaccMinCp && loss <= inaccMaxCp) { bestInaccIdx = (int)i; break; }
                 }
                 if (bestInaccIdx >= 0) {
                     std::string oldMove = bestMove;
@@ -6273,19 +6360,21 @@ done:
                     pickedScore = scoredMoves[bestInaccIdx].second;
                     cpLoss = std::max(0, bestScoreVal - pickedScore);
                     isTop1 = false;
-                    NSLog(@"[JB-18] DG: CPL inject %s→%s (proj %.1f < target*0.65 %.1f)",
-                          oldMove.c_str(), bestMove.c_str(), projCpl, jb18.dgTargetCplMean*0.65);
+                    NSLog(@"[JB-18] DG: CPL inject %s→%s (%dcp, proj %.1f < target*0.80 %.1f)",
+                          oldMove.c_str(), bestMove.c_str(), cpLoss, projCpl, jb18.dgTargetCplMean*0.80);
                 }
             }
         }
 
-        // Axis 3: Blunder injection — mild blunder after 15+ clean moves
-        if (jb18.dgScoredMoves >= 15 && jb18.dgBlunderCount == 0) {
-            if ((double)arc4random() / UINT32_MAX < jb18.dgTargetBlunderRate * 0.6) {
+        // Axis 3: Blunder injection — after 8+ clean moves
+        if (jb18.dgScoredMoves >= 8 && jb18.dgBlunderCount == 0) {
+            double blunderP = jb18.dgTargetBlunderRate * 1.2;
+            if (jb18.dgScoredMoves >= 12) blunderP *= 1.5;
+            if ((double)arc4random() / UINT32_MAX < blunderP) {
                 int blIdx = -1;
                 for (size_t i = 1; i < scoredMoves.size(); i++) {
                     int loss = bestScoreVal - scoredMoves[i].second;
-                    if (loss >= 60 && loss <= 150) { blIdx = (int)i; break; }
+                    if (loss >= blundMinCp && loss <= blundMaxCp) { blIdx = (int)i; break; }
                 }
                 if (blIdx >= 0) {
                     std::string oldMove = bestMove;
@@ -6293,25 +6382,53 @@ done:
                     pickedScore = scoredMoves[blIdx].second;
                     cpLoss = std::max(0, bestScoreVal - pickedScore);
                     isTop1 = false;
-                    NSLog(@"[JB-18] DG: blunder inject %s→%s (loss %dcp after %d clean moves)",
+                    NSLog(@"[JB-18] DG: blunder inject %s→%s (%dcp after %d clean moves)",
                           oldMove.c_str(), bestMove.c_str(), cpLoss, jb18.dgScoredMoves);
                 }
             }
         }
 
-        // Axis 4: Critical accuracy — miss best in critical positions when rate too high
+        // Axis 4: Critical accuracy — miss best in critical positions
         if (isCritical && isTop1 && jb18.dgCriticalCount >= 1) {
             double projCritRate = (double)(jb18.dgCriticalTop1 + 1) / (jb18.dgCriticalCount + 1);
             if (projCritRate > jb18.dgTargetCriticalRate) {
-                double missP = 0.50 + 0.30 * std::min(1.0, (projCritRate - jb18.dgTargetCriticalRate) / 0.15);
+                double missP = 0.70 + 0.25 * std::min(1.0, (projCritRate - jb18.dgTargetCriticalRate) / 0.12);
                 if ((double)arc4random() / UINT32_MAX < missP && scoredMoves.size() >= 2) {
+                    int missIdx = -1;
+                    for (size_t i = 1; i < scoredMoves.size(); i++) {
+                        int loss = bestScoreVal - scoredMoves[i].second;
+                        if (loss >= critMinCp && loss <= critMaxCp) { missIdx = (int)i; break; }
+                    }
+                    if (missIdx < 0) missIdx = 1;
                     std::string oldMove = bestMove;
-                    bestMove = scoredMoves[1].first;
-                    pickedScore = scoredMoves[1].second;
+                    bestMove = scoredMoves[missIdx].first;
+                    pickedScore = scoredMoves[missIdx].second;
                     cpLoss = std::max(0, bestScoreVal - pickedScore);
                     isTop1 = false;
-                    NSLog(@"[JB-18] DG: critical miss %s→%s (proj %.0f%% > target %.0f%%)",
-                          oldMove.c_str(), bestMove.c_str(), projCritRate*100, jb18.dgTargetCriticalRate*100);
+                    NSLog(@"[JB-18] DG: critical miss %s→%s (%dcp, proj %.0f%% > target %.0f%%)",
+                          oldMove.c_str(), bestMove.c_str(), cpLoss, projCritRate*100, jb18.dgTargetCriticalRate*100);
+                }
+            }
+        }
+
+        // Axis 5: CPL floor — if running CPL is too clean, force inaccuracy
+        if (jb18.dgScoredMoves >= 5) {
+            double curCpl = jb18.dgCplSum / jb18.dgScoredMoves;
+            double cplFloorThresh = 15.0 + 10.0 * (1.0 - eloFrac); // 25 at 800, 15 at 3200
+            if (curCpl < cplFloorThresh && (double)arc4random() / UINT32_MAX < 0.75) {
+                int floorIdx = -1;
+                for (size_t i = 1; i < scoredMoves.size(); i++) {
+                    int loss = bestScoreVal - scoredMoves[i].second;
+                    if (loss >= cplFloorCp && loss <= cplCeilCp) { floorIdx = (int)i; break; }
+                }
+                if (floorIdx >= 0) {
+                    std::string oldMove = bestMove;
+                    bestMove = scoredMoves[floorIdx].first;
+                    pickedScore = scoredMoves[floorIdx].second;
+                    cpLoss = std::max(0, bestScoreVal - pickedScore);
+                    isTop1 = (bestMove == scoredMoves[0].first);
+                    NSLog(@"[JB-18] DG: CPL floor %s→%s (%dcp, running cpl=%.0f < %.0f)",
+                          oldMove.c_str(), bestMove.c_str(), cpLoss, curCpl, cplFloorThresh);
                 }
             }
         }

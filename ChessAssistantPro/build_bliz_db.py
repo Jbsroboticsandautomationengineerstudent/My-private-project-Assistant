@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
-Pre-process Chess.com PGN files for the Bliz engine.
+Pre-process PGN files for the Bliz engine.
 Outputs a compact JSON: { "epd": { "uci_move": count, ... }, ... }
 Combines moves from all target players into one database.
+Supports both Chess.com exact names and classical "Lastname, First" formats.
 """
 import chess.pgn
 import json
@@ -10,18 +11,17 @@ import sys
 import os
 
 PLAYERS = [
-    {
-        "name": "chesterreyes",
-        "pgn": r"C:\Users\Administrator\Downloads\chesterreyes.pgn",
-    },
-    {
-        "name": "Jumbo",
-        "pgn": r"C:\Users\Administrator\Downloads\jumbo.pgn",
-    },
-    {
-        "name": "MITerryble",
-        "pgn": r"C:\Users\Administrator\Downloads\miterryble_bullet_blitz.pgn",
-    },
+    {"match": "chesterreyes", "pgn": r"C:\Users\Administrator\Downloads\chesterreyes.pgn"},
+    {"match": "Jumbo", "pgn": r"C:\Users\Administrator\Downloads\jumbo.pgn"},
+    {"match": "MITerryble", "pgn": r"C:\Users\Administrator\Downloads\miterryble_bullet_blitz.pgn"},
+    {"match": "Alekhine", "pgn": r"C:\Users\Administrator\Downloads\bliz_pgns\Alekhine.pgn"},
+    {"match": "Caruana", "pgn": r"C:\Users\Administrator\Downloads\bliz_pgns\Caruana.pgn"},
+    {"match": "Fischer", "pgn": r"C:\Users\Administrator\Downloads\bliz_pgns\Fischer.pgn"},
+    {"match": "Capablanca", "pgn": r"C:\Users\Administrator\Downloads\bliz_pgns\Capablanca.pgn"},
+    {"match": "Karpov", "pgn": r"C:\Users\Administrator\Downloads\bliz_pgns\Karpov.pgn"},
+    {"match": "Kramnik", "pgn": r"C:\Users\Administrator\Downloads\bliz_pgns\Kramnik.pgn"},
+    {"match": "Polgar", "pgn": r"C:\Users\Administrator\Downloads\bliz_pgns\PolgarJ.pgn"},
+    {"match": "Shirov", "pgn": r"C:\Users\Administrator\Downloads\bliz_pgns\Shirov.pgn"},
 ]
 
 OUTPUT_JSON = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bliz_db.json")
@@ -30,10 +30,18 @@ def epd_key(board):
     parts = board.fen().split()
     return f"{parts[0]} {parts[1]} {parts[2]} {parts[3]}"
 
-def process_pgn(pgn_path, target_player, db):
+def name_matches(player_name, match_key):
+    match_lower = match_key.lower()
+    name_lower = player_name.lower()
+    if name_lower == match_lower:
+        return True
+    if match_lower in name_lower:
+        return True
+    return False
+
+def process_pgn(pgn_path, match_key, db):
     game_count = 0
     move_count = 0
-    target_lower = target_player.lower()
 
     with open(pgn_path, encoding="utf-8", errors="replace") as f:
         while True:
@@ -44,15 +52,15 @@ def process_pgn(pgn_path, target_player, db):
             white = game.headers.get("White", "")
             black = game.headers.get("Black", "")
 
-            is_white = white.lower() == target_lower
-            is_black = black.lower() == target_lower
+            is_white = name_matches(white, match_key)
+            is_black = name_matches(black, match_key)
 
             if not is_white and not is_black:
                 continue
 
             game_count += 1
             if game_count % 500 == 0:
-                print(f"  [{target_player}] {game_count} games, {move_count} moves, {len(db)} positions...", file=sys.stderr)
+                print(f"  [{match_key}] {game_count} games, {move_count} moves, {len(db)} positions...", file=sys.stderr)
 
             board = game.board()
             for move in game.mainline_moves():
@@ -69,7 +77,7 @@ def process_pgn(pgn_path, target_player, db):
 
                 board.push(move)
 
-    print(f"  [{target_player}] Done: {game_count} games, {move_count} moves", file=sys.stderr)
+    print(f"  [{match_key}] Done: {game_count} games, {move_count} moves", file=sys.stderr)
     return game_count, move_count
 
 def main():
@@ -80,15 +88,11 @@ def main():
     for player in PLAYERS:
         pgn_path = player["pgn"]
         if not os.path.exists(pgn_path):
-            alt = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", os.path.basename(pgn_path))
-            if os.path.exists(alt):
-                pgn_path = alt
-            else:
-                print(f"  [{player['name']}] PGN not found: {pgn_path}, skipping", file=sys.stderr)
-                continue
+            print(f"  [{player['match']}] PGN not found: {pgn_path}, skipping", file=sys.stderr)
+            continue
 
-        print(f"Processing {player['name']} from {pgn_path}...", file=sys.stderr)
-        gc, mc = process_pgn(pgn_path, player["name"], db)
+        print(f"Processing {player['match']} from {pgn_path}...", file=sys.stderr)
+        gc, mc = process_pgn(pgn_path, player["match"], db)
         total_games += gc
         total_moves += mc
 

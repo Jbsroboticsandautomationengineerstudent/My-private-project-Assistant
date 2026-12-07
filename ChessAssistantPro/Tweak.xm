@@ -5974,7 +5974,7 @@ static std::string JB18BookLookup(const char *fen) {
     return candidates.back().uci;
 }
 
-// ─── Bliz Engine: Pure game-database lookup from chesterreyes's history ───
+// ─── Bliz Engine: Pure game-database lookup — zero AI, zero engine, zero bot ───
 
 static NSDictionary *blizDB = nil;
 
@@ -6690,7 +6690,11 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
         originalEngineGo(fen, arg1, arg2, arg3, forwarded);
         return;
     }
-    if (!position) { originalEngineGo(fen, arg1, arg2, arg3, forwarded); return; }
+    if (!position) {
+        if (useBliz) return;
+        originalEngineGo(fen, arg1, arg2, arg3, forwarded);
+        return;
+    }
     if (useBliz) {
         BlizLoadDB();
         std::string epd = JB18FenToEPD(fen);

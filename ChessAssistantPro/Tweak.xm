@@ -4363,8 +4363,6 @@ static const char *HECoreChooseMove(const char *fen, int ply, int elo) {
 
     // Detection governor v6: quota-based + CPL²-weighted (same as JB18 v6).
     {
-        double dgEloFrac = std::max(0.0, std::min(1.0, (elo - 800.0) / 2400.0));
-
     if (n > 1) {
         int cpLoss = std::max(0, HEL[0].cp - HEL[k].cp);
         bool isTop1 = (k == 0);

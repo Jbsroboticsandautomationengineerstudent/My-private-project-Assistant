@@ -22,6 +22,10 @@ PLAYERS = [
     {"match": "Kramnik", "pgn": r"C:\Users\Administrator\Downloads\bliz_pgns\Kramnik.pgn"},
     {"match": "Polgar", "pgn": r"C:\Users\Administrator\Downloads\bliz_pgns\PolgarJ.pgn"},
     {"match": "Shirov", "pgn": r"C:\Users\Administrator\Downloads\bliz_pgns\Shirov.pgn"},
+    {"match": "Tal", "pgn": r"C:\Users\Administrator\Downloads\bliz_pgns\Tal.pgn"},
+    {"match": "Morphy", "pgn": r"C:\Users\Administrator\Downloads\bliz_pgns\Morphy.pgn"},
+    {"match": "Kasparov", "pgn": r"C:\Users\Administrator\Downloads\bliz_pgns\Kasparov.pgn"},
+    {"match": "Carlsen", "pgn": r"C:\Users\Administrator\Downloads\bliz_pgns\Carlsen.pgn"},
 ]
 
 OUTPUT_JSON = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bliz_db.json")
@@ -35,7 +39,7 @@ def name_matches(player_name, match_key):
     name_lower = player_name.lower()
     if name_lower == match_lower:
         return True
-    if match_lower in name_lower:
+    if name_lower.startswith(match_lower):
         return True
     return False
 

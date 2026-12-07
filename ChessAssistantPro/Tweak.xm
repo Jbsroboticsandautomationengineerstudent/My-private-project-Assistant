@@ -2677,8 +2677,8 @@ static void HECoreNewGame(int playingWhite, int elo) {
     {
         double eloScale = std::max(0.0, std::min(1.0, (HEHP.t - 0.5) / 2.5));
         HES.gameComplexityPenalty = 0.10 + HEFrand() * 0.40;
-        HES.gameTopMoveAvoid     = std::max(0.06, (0.20 - 0.08 * eloScale) * (0.7 + HEFrand() * 0.6));
-        HES.gameCriticalMissRate = std::max(0.04, (0.15 - 0.06 * eloScale) * (0.6 + HEFrand() * 0.8));
+        HES.gameTopMoveAvoid     = std::max(0.10, (0.28 - 0.10 * eloScale) * (0.7 + HEFrand() * 0.6));
+        HES.gameCriticalMissRate = std::max(0.08, (0.22 - 0.08 * eloScale) * (0.6 + HEFrand() * 0.8));
         HES.gameAccuracyVariance = 5.0 + HEFrand() * 15.0;
         HES.gameOpeningBoost     = HEFrand() * 15.0 * (0.5 + 0.5 * eloScale);
         HES.gameEndgameDecay     = HEFrand() * 10.0 * (1.0 - 0.4 * eloScale);
@@ -2695,10 +2695,10 @@ static void HECoreNewGame(int playingWhite, int elo) {
     HES.dgCriticalTop1 = 0;
     {
         double eloFrac = std::max(0.0, std::min(1.0, (elo - 800.0) / 2400.0));
-        HES.dgTargetTop1Rate    = 0.20 + 0.06 * eloFrac + HEFrand() * 0.04;
-        HES.dgTargetCplMean     = 100.0 - 35.0 * eloFrac + HEFrand() * 15.0;
-        HES.dgTargetBlunderRate = 0.22 - 0.10 * eloFrac + HEFrand() * 0.04;
-        HES.dgTargetCriticalRate= 0.35 + 0.10 * eloFrac + HEFrand() * 0.08;
+        HES.dgTargetTop1Rate    = 0.18 + 0.04 * eloFrac + HEFrand() * 0.03;
+        HES.dgTargetCplMean     = 130.0 - 45.0 * eloFrac + HEFrand() * 15.0;
+        HES.dgTargetBlunderRate = 0.25 - 0.10 * eloFrac + HEFrand() * 0.04;
+        HES.dgTargetCriticalRate= 0.30 + 0.08 * eloFrac + HEFrand() * 0.06;
     }
 
     // Advanced stochastic chaos initialization — unique per game
@@ -4402,12 +4402,12 @@ static const char *HECoreChooseMove(const char *fen, int ply, int elo) {
             estTotal * HES.dgTargetBlunderRate - HES.dgBlunderCount);
         double currentCpl = HES.dgScoredMoves > 0 ? HES.dgCplSum / HES.dgScoredMoves : 0;
 
-        double degradeP = std::min(0.95, std::max(0.55, neededNonTop1 / estRemaining * 1.3));
-        double blunderP = std::min(0.45, std::max(0.0, neededBlunders / estRemaining * 2.0));
+        double degradeP = std::min(0.95, std::max(0.65, neededNonTop1 / estRemaining * 1.5));
+        double blunderP = std::min(0.50, std::max(0.05, neededBlunders / estRemaining * 2.5));
 
-        if (currentCpl < HES.dgTargetCplMean * 0.70 && HES.dgScoredMoves >= 1) {
-            degradeP = std::min(0.95, degradeP + 0.15);
-            blunderP = std::min(0.50, blunderP + 0.10);
+        if (currentCpl < HES.dgTargetCplMean * 0.80 && HES.dgScoredMoves >= 1) {
+            degradeP = std::min(0.95, degradeP + 0.20);
+            blunderP = std::min(0.55, blunderP + 0.15);
         }
 
         bool degraded = false;
@@ -4428,14 +4428,14 @@ static const char *HECoreChooseMove(const char *fen, int ply, int elo) {
         }
 
         if (!degraded && isCritical && isTop1) {
-            double critMissP = std::max(0.50, 1.0 - HES.dgTargetCriticalRate);
+            double critMissP = std::max(0.60, 1.0 - HES.dgTargetCriticalRate);
             if (HES.dgCriticalCount >= 1) {
                 double curCritRate = (double)HES.dgCriticalTop1 / HES.dgCriticalCount;
-                if (curCritRate >= HES.dgTargetCriticalRate) critMissP = 0.90;
+                if (curCritRate >= HES.dgTargetCriticalRate) critMissP = 0.95;
             }
             if (HEFrand() < critMissP) {
-                int alt = findAlt(60, 300);
-                if (alt < 0) alt = findAlt(30, 400);
+                int alt = findAlt(80, 300);
+                if (alt < 0) alt = findAlt(40, 400);
                 if (alt < 0 && n >= 2) alt = 1;
                 if (alt >= 0) {
                     NSLog(@"[ChessAssistantPro] DGv6: crit miss %s→%s (%dcp, p=%.0f%%)",
@@ -4449,9 +4449,9 @@ static const char *HECoreChooseMove(const char *fen, int ply, int elo) {
         }
 
         if (!degraded && isTop1 && HEFrand() < degradeP) {
-            int alt = findAlt(60, 250);
-            if (alt < 0) alt = findAlt(30, 350);
-            if (alt < 0) alt = findAlt(15, 500);
+            int alt = findAlt(80, 300);
+            if (alt < 0) alt = findAlt(40, 400);
+            if (alt < 0) alt = findAlt(20, 500);
             if (alt < 0 && n >= 2) alt = 1;
             if (alt >= 0) {
                 NSLog(@"[ChessAssistantPro] DGv6: dodge %s→%s (%dcp, p=%.0f%%)",
@@ -4465,11 +4465,11 @@ static const char *HECoreChooseMove(const char *fen, int ply, int elo) {
 
         if (!degraded && HES.dgScoredMoves >= 1) {
             double projCpl = (HES.dgCplSum + cpLoss) / (HES.dgScoredMoves + 1);
-            if (projCpl < HES.dgTargetCplMean * 0.80) {
-                int cpNeed = (int)(HES.dgTargetCplMean * 1.5 - projCpl);
-                cpNeed = std::max(50, std::min(300, cpNeed));
+            if (projCpl < HES.dgTargetCplMean * 0.85) {
+                int cpNeed = (int)(HES.dgTargetCplMean * 2.0 - projCpl);
+                cpNeed = std::max(80, std::min(400, cpNeed));
                 int alt = findAlt(cpNeed, cpNeed * 3);
-                if (alt < 0) alt = findAlt(30, 500);
+                if (alt < 0) alt = findAlt(50, 600);
                 if (alt >= 0) {
                     NSLog(@"[ChessAssistantPro] DGv6: CPL enforce %s→%s (%dcp, proj=%.0f target=%.0f)",
                           HEL[k].move, HEL[alt].move, HEL[0].cp - HEL[alt].cp, projCpl, HES.dgTargetCplMean);
@@ -4484,7 +4484,7 @@ static const char *HECoreChooseMove(const char *fen, int ply, int elo) {
         HES.dgScoredMoves++;
         HES.dgTop1Count += (k == 0) ? 1 : 0;
         HES.dgCplSum += finalCpl;
-        HES.dgBlunderCount += (finalCpl >= 150) ? 1 : 0;
+        HES.dgBlunderCount += (finalCpl >= 120) ? 1 : 0;
         if (isCritical) {
             HES.dgCriticalCount++;
             HES.dgCriticalTop1 += (k == 0) ? 1 : 0;
@@ -5907,10 +5907,10 @@ static void JB18NewGame(void) {
     jb18.dgBlunderCount = 0;
     jb18.dgCriticalCount = 0;
     jb18.dgCriticalTop1 = 0;
-    jb18.dgTargetTop1Rate = 0.25;
-    jb18.dgTargetCplMean = 90.0;
-    jb18.dgTargetBlunderRate = 0.20;
-    jb18.dgTargetCriticalRate = 0.40;
+    jb18.dgTargetTop1Rate = 0.20;
+    jb18.dgTargetCplMean = 120.0;
+    jb18.dgTargetBlunderRate = 0.23;
+    jb18.dgTargetCriticalRate = 0.33;
     NSLog(@"[JB-18] New game #%d, mood: ALL-COMBINED", jb18.gameCount);
 }
 
@@ -5986,10 +5986,10 @@ static BOOL CAPExternalJB18Move(const char *fen, int elo, std::string &bestMove)
         double r2 = (double)arc4random() / UINT32_MAX;
         double r3 = (double)arc4random() / UINT32_MAX;
         double r4 = (double)arc4random() / UINT32_MAX;
-        jb18.dgTargetTop1Rate     = 0.20 + 0.06 * eloFrac + r1 * 0.04;
-        jb18.dgTargetCplMean      = 100.0 - 35.0 * eloFrac + r2 * 15.0;
-        jb18.dgTargetBlunderRate  = 0.22 - 0.10 * eloFrac + r3 * 0.04;
-        jb18.dgTargetCriticalRate = 0.35 + 0.10 * eloFrac + r4 * 0.08;
+        jb18.dgTargetTop1Rate     = 0.18 + 0.04 * eloFrac + r1 * 0.03;
+        jb18.dgTargetCplMean      = 130.0 - 45.0 * eloFrac + r2 * 15.0;
+        jb18.dgTargetBlunderRate  = 0.25 - 0.10 * eloFrac + r3 * 0.04;
+        jb18.dgTargetCriticalRate = 0.30 + 0.08 * eloFrac + r4 * 0.06;
         NSLog(@"[JB-18] DG targets (elo %d): top1=%.0f%% cpl=%.0f bl=%.0f%% crit=%.0f%%",
               elo, jb18.dgTargetTop1Rate*100, jb18.dgTargetCplMean,
               jb18.dgTargetBlunderRate*100, jb18.dgTargetCriticalRate*100);
@@ -6179,11 +6179,11 @@ done:
     // ELO-scaled window: humans at all levels consider imperfect moves
     // Low ELO: wide natural window already. High ELO: widen to at least 80cp
     double eloFrac = std::max(0.0, std::min(1.0, (elo - 800.0) / 2400.0));
-    int dgMinWindow = (int)(160 - 60 * eloFrac); // 160cp at 800, 120cp at 3200
-    int dgWindow = std::max(ep.window, dgMinWindow + (int)(arc4random_uniform(30)));
-    double tau = (0.08 + 0.04 * jb18.moodAlpha[2]) * JB18BrainTauMult(elo);
-    double tauFloor = 0.18 - 0.06 * eloFrac; // 0.18 at 800, 0.14 at 3200
-    if (tau < tauFloor) tau = tauFloor + ((double)arc4random() / UINT32_MAX) * 0.05;
+    int dgMinWindow = (int)(200 - 70 * eloFrac); // 200cp at 800, 130cp at 3200
+    int dgWindow = std::max(ep.window, dgMinWindow + (int)(arc4random_uniform(40)));
+    double tau = (0.10 + 0.05 * jb18.moodAlpha[2]) * JB18BrainTauMult(elo);
+    double tauFloor = 0.22 - 0.07 * eloFrac; // 0.22 at 800, 0.15 at 3200
+    if (tau < tauFloor) tau = tauFloor + ((double)arc4random() / UINT32_MAX) * 0.06;
     double brainA = JB18BrainAmplitude(elo);
     double brainRisk = JB18BrainRisk(elo);
 
@@ -6318,12 +6318,12 @@ done:
             estTotal * jb18.dgTargetBlunderRate - jb18.dgBlunderCount);
         double currentCpl = jb18.dgScoredMoves > 0 ? jb18.dgCplSum / jb18.dgScoredMoves : 0;
 
-        double degradeP = std::min(0.95, std::max(0.55, neededNonTop1 / estRemaining * 1.3));
-        double blunderP = std::min(0.45, std::max(0.0, neededBlunders / estRemaining * 2.0));
+        double degradeP = std::min(0.95, std::max(0.65, neededNonTop1 / estRemaining * 1.5));
+        double blunderP = std::min(0.50, std::max(0.05, neededBlunders / estRemaining * 2.5));
 
-        if (currentCpl < jb18.dgTargetCplMean * 0.70 && jb18.dgScoredMoves >= 1) {
-            degradeP = std::min(0.95, degradeP + 0.15);
-            blunderP = std::min(0.50, blunderP + 0.10);
+        if (currentCpl < jb18.dgTargetCplMean * 0.80 && jb18.dgScoredMoves >= 1) {
+            degradeP = std::min(0.95, degradeP + 0.20);
+            blunderP = std::min(0.55, blunderP + 0.15);
         }
 
         bool degraded = false;
@@ -6345,14 +6345,14 @@ done:
         }
 
         if (!degraded && isCritical && isTop1) {
-            double critMissP = std::max(0.50, 1.0 - jb18.dgTargetCriticalRate);
+            double critMissP = std::max(0.60, 1.0 - jb18.dgTargetCriticalRate);
             if (jb18.dgCriticalCount >= 1) {
                 double curCritRate = (double)jb18.dgCriticalTop1 / jb18.dgCriticalCount;
-                if (curCritRate >= jb18.dgTargetCriticalRate) critMissP = 0.90;
+                if (curCritRate >= jb18.dgTargetCriticalRate) critMissP = 0.95;
             }
             if ((double)arc4random() / UINT32_MAX < critMissP) {
-                int alt = findAlt(60, 300);
-                if (alt < 0) alt = findAlt(30, 400);
+                int alt = findAlt(80, 300);
+                if (alt < 0) alt = findAlt(40, 400);
                 if (alt < 0 && scoredMoves.size() >= 2) alt = 1;
                 if (alt >= 0) {
                     bestMove = scoredMoves[alt].first;
@@ -6367,9 +6367,9 @@ done:
         }
 
         if (!degraded && isTop1 && (double)arc4random() / UINT32_MAX < degradeP) {
-            int alt = findAlt(60, 250);
-            if (alt < 0) alt = findAlt(30, 350);
-            if (alt < 0) alt = findAlt(15, 500);
+            int alt = findAlt(80, 300);
+            if (alt < 0) alt = findAlt(40, 400);
+            if (alt < 0) alt = findAlt(20, 500);
             if (alt < 0 && scoredMoves.size() >= 2) alt = 1;
             if (alt >= 0) {
                 bestMove = scoredMoves[alt].first;
@@ -6384,11 +6384,11 @@ done:
 
         if (!degraded && jb18.dgScoredMoves >= 1) {
             double projCpl = (jb18.dgCplSum + cpLoss) / (jb18.dgScoredMoves + 1);
-            if (projCpl < jb18.dgTargetCplMean * 0.80) {
-                int cpNeed = (int)(jb18.dgTargetCplMean * 1.5 - projCpl);
-                cpNeed = std::max(50, std::min(300, cpNeed));
+            if (projCpl < jb18.dgTargetCplMean * 0.85) {
+                int cpNeed = (int)(jb18.dgTargetCplMean * 2.0 - projCpl);
+                cpNeed = std::max(80, std::min(400, cpNeed));
                 int alt = findAlt(cpNeed, cpNeed * 3);
-                if (alt < 0) alt = findAlt(30, 500);
+                if (alt < 0) alt = findAlt(50, 600);
                 if (alt >= 0) {
                     bestMove = scoredMoves[alt].first;
                     pickedScore = scoredMoves[alt].second;
@@ -6403,7 +6403,7 @@ done:
         jb18.dgScoredMoves++;
         jb18.dgTop1Count += isTop1 ? 1 : 0;
         jb18.dgCplSum += cpLoss;
-        jb18.dgBlunderCount += (cpLoss >= 150) ? 1 : 0;
+        jb18.dgBlunderCount += (cpLoss >= 120) ? 1 : 0;
         if (isCritical) {
             jb18.dgCriticalCount++;
             jb18.dgCriticalTop1 += isTop1 ? 1 : 0;

@@ -551,7 +551,8 @@ typedef NS_ENUM(NSInteger, CAPAutoEngine) {
     CAPAutoEngineStockfish19,
     CAPAutoEngineTriumviratus,
     CAPAutoEngineJB18,
-    CAPAutoEngineMaia3
+    CAPAutoEngineMaia3,
+    CAPAutoEngineBliz
 };
 
 static CAPAutoEngine CAPActiveEngine = CAPAutoEngineMaia;
@@ -567,12 +568,13 @@ static CAPAutoEngine CAPSelectedAutoEngine(void) {
     if (![defaults objectForKey:kAutoEngineKey]) {
         if ([defaults boolForKey:@"ChessAssist_UseMaia"]) return CAPAutoEngineMaia;
         NSInteger godVal = [defaults integerForKey:kGodEngineKey];
-        return godVal == 3 ? CAPAutoEngineMaia3 :
+        return godVal == 4 ? CAPAutoEngineBliz :
+            godVal == 3 ? CAPAutoEngineMaia3 :
             godVal == 2 ? CAPAutoEngineJB18 :
             godVal == 1 ? CAPAutoEngineTriumviratus : CAPAutoEngineStockfish19;
     }
     NSInteger value = [defaults integerForKey:kAutoEngineKey];
-    return value >= CAPAutoEngineMaia && value <= CAPAutoEngineMaia3 ?
+    return value >= CAPAutoEngineMaia && value <= CAPAutoEngineBliz ?
         (CAPAutoEngine)value : CAPAutoEngineMaia;
 }
 
@@ -5971,6 +5973,68 @@ static std::string JB18BookLookup(const char *fen) {
     return candidates.back().uci;
 }
 
+// ─── Bliz Engine: Pure game-database lookup from chesterreyes's history ───
+
+static NSDictionary *blizDB = nil;
+
+static void BlizLoadDB(void) {
+    if (blizDB) return;
+    NSString *bundlePath = nil;
+    for (NSString *candidate in @[
+        @"/var/jb/Library/Application Support/ChessAssistantPro/bliz_db.json",
+        @"/Library/Application Support/ChessAssistantPro/bliz_db.json",
+        [[[NSBundle mainBundle] bundlePath] stringByAppendingPathComponent:@"bliz_db.json"]
+    ]) {
+        if ([[NSFileManager defaultManager] fileExistsAtPath:candidate]) {
+            bundlePath = candidate;
+            break;
+        }
+    }
+    if (!bundlePath) {
+        NSLog(@"[Bliz] bliz_db.json not found");
+        return;
+    }
+    NSData *data = [NSData dataWithContentsOfFile:bundlePath];
+    if (!data) { NSLog(@"[Bliz] Failed to read bliz_db.json"); return; }
+    NSError *err = nil;
+    id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:&err];
+    if (err || ![parsed isKindOfClass:[NSDictionary class]]) {
+        NSLog(@"[Bliz] JSON parse error: %@", err);
+        return;
+    }
+    blizDB = parsed;
+    NSLog(@"[Bliz] Loaded %lu positions", (unsigned long)[blizDB count]);
+}
+
+static std::string BlizLookup(const char *fen) {
+    BlizLoadDB();
+    if (!blizDB) return "";
+    std::string epd = JB18FenToEPD(fen);
+    NSString *key = [NSString stringWithUTF8String:epd.c_str()];
+    NSDictionary *moves = blizDB[key];
+    if (!moves || ![moves isKindOfClass:[NSDictionary class]] || moves.count == 0) return "";
+
+    int totalWeight = 0;
+    for (NSString *uci in moves) {
+        totalWeight += [moves[uci] intValue];
+    }
+    if (totalWeight <= 0) return "";
+
+    int pick = arc4random_uniform(totalWeight);
+    int cumulative = 0;
+    for (NSString *uci in moves) {
+        cumulative += [moves[uci] intValue];
+        if (pick < cumulative) {
+            NSLog(@"[Bliz] EPD=%@ → %@ (weight %d/%d, %lu candidates)",
+                  key, uci, [moves[uci] intValue], totalWeight,
+                  (unsigned long)moves.count);
+            return [uci UTF8String];
+        }
+    }
+    NSString *fallback = [[moves allKeys] firstObject];
+    return fallback ? [fallback UTF8String] : "";
+}
+
 static BOOL CAPExternalJB18Move(const char *fen, int elo, std::string &bestMove) {
     if (!fen) return NO;
     JB18EloParams ep = JB18InterpolateElo(elo);
@@ -6615,22 +6679,42 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
         CAPSelectedAutoEngine() : CAPAutoEngineStockfish19;
     NSInteger godVal = [defaults integerForKey:kGodEngineKey];
     if (!([defaults boolForKey:kAutoPlayKey] && CAPSelectedAutoEngine() != CAPAutoEngineMaia)) {
-        if (godVal == 3) selectedEngine = CAPAutoEngineMaia3;
+        if (godVal == 4) selectedEngine = CAPAutoEngineBliz;
+        else if (godVal == 3) selectedEngine = CAPAutoEngineMaia3;
         else if (godVal == 2) selectedEngine = CAPAutoEngineJB18;
         else if (godVal == 1) selectedEngine = CAPAutoEngineTriumviratus;
     }
     CAPActiveEngine = selectedEngine;
+    BOOL useBliz = selectedEngine == CAPAutoEngineBliz;
     BOOL useJB18 = selectedEngine == CAPAutoEngineJB18;
     BOOL useTriumviratus = selectedEngine == CAPAutoEngineTriumviratus;
     BOOL useMaia3 = selectedEngine == CAPAutoEngineMaia3;
-    if (!useJB18 && !useMaia3 &&
+    if (!useJB18 && !useMaia3 && !useBliz &&
         access(useTriumviratus ? kTriumviratusPath : kStockfish19Path, X_OK) != 0 &&
         access(kStockfish19Path, X_OK) != 0) {
         originalEngineGo(fen, arg1, arg2, arg3, forwarded);
         return;
     }
-    // JB-18 handles its own binary check internally (book moves work without binary)
     if (!position) { originalEngineGo(fen, arg1, arg2, arg3, forwarded); return; }
+    if (useBliz) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+            if (engineGeneration.load() != request) return;
+            std::string blizMove = BlizLookup(position.UTF8String);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (engineGeneration.load() != request) return;
+                if (blizMove.empty()) {
+                    NSLog(@"[Bliz] No move in DB for position, falling back to Stockfish");
+                    originalEngineGo(position.UTF8String, arg1, arg2, arg3, forwarded);
+                    return;
+                }
+                EngineLine result = {};
+                strlcpy(result.move, blizMove.c_str(), sizeof(result.move));
+                result.value = 50;
+                forwarded(&result, 1);
+            });
+        });
+        return;
+    }
     if (useMaia3) {
         if (!CAPMaiaSession()) {
             originalEngineGo(fen, arg1, arg2, arg3, forwarded);
@@ -6732,7 +6816,8 @@ static void CAPSyncEngineChoiceUI(id panel) {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     CAPAutoEngine selected = CAPSelectedAutoEngine();
     if (selected != CAPAutoEngineMaia) {
-        NSInteger godIdx = selected == CAPAutoEngineMaia3 ? 3 :
+        NSInteger godIdx = selected == CAPAutoEngineBliz ? 4 :
+            selected == CAPAutoEngineMaia3 ? 3 :
             selected == CAPAutoEngineJB18 ? 2 :
             selected == CAPAutoEngineTriumviratus ? 1 : 0;
         [defaults setInteger:godIdx forKey:kGodEngineKey];
@@ -6741,7 +6826,8 @@ static void CAPSyncEngineChoiceUI(id panel) {
     UIView *godRow = objc_getAssociatedObject(panel, &kGodEngineRowKey);
     UISegmentedControl *god = godRow ? CAPFindSegment(godRow) : nil;
     if (god) {
-        NSInteger godIdx = selected == CAPAutoEngineMaia3 ? 3 :
+        NSInteger godIdx = selected == CAPAutoEngineBliz ? 4 :
+            selected == CAPAutoEngineMaia3 ? 3 :
             selected == CAPAutoEngineJB18 ? 2 :
             selected == CAPAutoEngineTriumviratus ? 1 : 0;
         god.selectedSegmentIndex = godIdx;
@@ -6877,9 +6963,9 @@ static void CAPInsertGodEngine(id panel) {
     }
     if (!stack || ![panel respondsToSelector:@selector(rowTitle:control:)]) return;
     UISegmentedControl *choice = [[UISegmentedControl alloc]
-        initWithItems:@[@"SF 19", @"Triumv", @"JB-18", @"Maia3-5m"]];
+        initWithItems:@[@"SF 19", @"Triumv", @"JB-18", @"Maia3-5m", @"Bliz"]];
     NSInteger godVal = [[NSUserDefaults standardUserDefaults] integerForKey:kGodEngineKey];
-    choice.selectedSegmentIndex = godVal == 3 ? 3 : godVal == 2 ? 2 : godVal == 1 ? 1 : 0;
+    choice.selectedSegmentIndex = godVal == 4 ? 4 : godVal == 3 ? 3 : godVal == 2 ? 2 : godVal == 1 ? 1 : 0;
     [choice addTarget:panel action:@selector(cap_godEngineChanged:)
        forControlEvents:UIControlEventValueChanged];
     if ([panel respondsToSelector:@selector(styleSeg:)])
@@ -7184,7 +7270,8 @@ static void CAPInstallDumpGesture(id panel) {
     [[NSUserDefaults standardUserDefaults] setInteger:sender.selectedSegmentIndex
                                                forKey:kGodEngineKey];
     if ([[NSUserDefaults standardUserDefaults] boolForKey:kAutoPlayKey]) {
-        CAPAutoEngine eng = sender.selectedSegmentIndex == 3 ? CAPAutoEngineMaia3 :
+        CAPAutoEngine eng = sender.selectedSegmentIndex == 4 ? CAPAutoEngineBliz :
+            sender.selectedSegmentIndex == 3 ? CAPAutoEngineMaia3 :
             sender.selectedSegmentIndex == 2 ? CAPAutoEngineJB18 :
             sender.selectedSegmentIndex == 1 ? CAPAutoEngineTriumviratus : CAPAutoEngineStockfish19;
         [[NSUserDefaults standardUserDefaults] setInteger:eng forKey:kAutoEngineKey];

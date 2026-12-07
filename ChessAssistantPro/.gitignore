@@ -2,7 +2,18 @@
 .analysis_tools/
 .build-sources/
 .theos/
-layout/
+layout/*
+!layout/var/
+layout/var/*
+!layout/var/jb/
+layout/var/jb/*
+!layout/var/jb/Library/
+layout/var/jb/Library/*
+!layout/var/jb/Library/Application Support/
+layout/var/jb/Library/Application Support/*
+!layout/var/jb/Library/Application Support/ChessAssistantPro/
+layout/var/jb/Library/Application Support/ChessAssistantPro/*
+!layout/var/jb/Library/Application Support/ChessAssistantPro/bliz_db.json
 packages/
 __pycache__/
 *.pyc

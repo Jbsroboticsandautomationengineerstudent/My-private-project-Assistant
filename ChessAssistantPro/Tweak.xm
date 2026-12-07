@@ -574,42 +574,6 @@ static NSString *CAPPositionKey(NSString *fen) {
     return fields.count == 4 ? [fields componentsJoinedByString:@" "] : nil;
 }
 
-static BOOL CAPBoardMatchesPosition(id board, id game, NSString *positionKey) {
-    SEL selector = @selector(fenForCurrentPosition:flipped:);
-    for (id source in @[game, board]) {
-        if (![source respondsToSelector:selector]) continue;
-        id value = ((id (*)(id, SEL, BOOL, BOOL))objc_msgSend)(source, selector, YES, NO);
-        if ([value isKindOfClass:NSString.class] &&
-            [CAPPositionKey(value) isEqualToString:positionKey]) return YES;
-    }
-    return NO;
-}
-
-static UIView *CAPFindMatchingBoard(UIView *view, NSString *positionKey, BOOL whiteToMove) {
-    if (view.hidden || view.alpha < 0.05) return nil;
-    Class boardClass = NSClassFromString(@"CHBoardView");
-    Class analysisClass = NSClassFromString(@"CHAnalysisBoardView");
-    if (boardClass && [view isKindOfClass:boardClass] &&
-        !(analysisClass && [view isKindOfClass:analysisClass]) &&
-        view.window && CGRectIntersectsRect([view convertRect:view.bounds toView:view.window],
-                                            view.window.bounds) &&
-        [view respondsToSelector:@selector(chessGame)] &&
-        [view respondsToSelector:@selector(makeMove:throughTouches:)]) {
-        SEL permission = whiteToMove ? @selector(allowUserToMakeWhiteMoves)
-                                     : @selector(allowUserToMakeBlackMoves);
-        id game = ((id (*)(id, SEL))objc_msgSend)(view, @selector(chessGame));
-        if (game && [view respondsToSelector:permission] &&
-            ((BOOL (*)(id, SEL))objc_msgSend)(view, permission) &&
-            CAPBoardMatchesPosition(view, game, positionKey))
-            return view;
-    }
-    for (UIView *child in view.subviews) {
-        UIView *found = CAPFindMatchingBoard(child, positionKey, whiteToMove);
-        if (found) return found;
-    }
-    return nil;
-}
-
 static BOOL CAPMoveWord(NSString *name) {
     return [name rangeOfString:@"move" options:NSCaseInsensitiveSearch].location != NSNotFound &&
            [name rangeOfString:@"remove" options:NSCaseInsensitiveSearch].location == NSNotFound;
@@ -5533,6 +5497,247 @@ static void BlizLoadDB(void) {
     NSLog(@"[Bliz] Loaded %lu positions from %@", (unsigned long)[blizDB count], [bundlePath lastPathComponent]);
 }
 
+// ─── Bliz Style Fallback: plays from pre-computed piece-movement DNA ───
+static NSDictionary *blizPieceMoves = nil;
+static NSDictionary *blizHeatmaps = nil;
+
+static void BlizLoadStyle(void) {
+    if (blizPieceMoves) return;
+    NSString *bundlePath = nil;
+    NSArray *candidates = @[
+        @"/var/jb/Library/Application Support/ChessAssistantPro/bliz_style.json.gz",
+        @"/Library/Application Support/ChessAssistantPro/bliz_style.json.gz",
+        [[[NSBundle mainBundle] bundlePath] stringByAppendingPathComponent:@"bliz_style.json.gz"],
+        @"/var/jb/Library/Application Support/ChessAssistantPro/bliz_style.json",
+        @"/Library/Application Support/ChessAssistantPro/bliz_style.json",
+    ];
+    for (NSString *candidate in candidates) {
+        if ([[NSFileManager defaultManager] fileExistsAtPath:candidate]) {
+            bundlePath = candidate;
+            break;
+        }
+    }
+    if (!bundlePath) { NSLog(@"[Bliz/Style] bliz_style.json(.gz) not found"); return; }
+    NSLog(@"[Bliz/Style] Loading from %@...", bundlePath);
+    NSData *data = nil;
+    if ([bundlePath hasSuffix:@".gz"]) {
+        data = BlizDecompressGzip(bundlePath);
+    } else {
+        data = [NSData dataWithContentsOfFile:bundlePath];
+    }
+    if (!data) { NSLog(@"[Bliz/Style] Failed to load"); return; }
+    NSError *err = nil;
+    id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:&err];
+    if (err || ![parsed isKindOfClass:[NSDictionary class]]) {
+        NSLog(@"[Bliz/Style] JSON parse error: %@", err);
+        return;
+    }
+    blizPieceMoves = parsed[@"piece_moves"];
+    blizHeatmaps = parsed[@"heatmaps"];
+    NSLog(@"[Bliz/Style] Loaded style data (%lu piece types)",
+          (unsigned long)[blizPieceMoves count]);
+}
+
+struct BlizPiece { char type; bool white; };
+
+static void BlizParseBoard(const char *fen, BlizPiece board[64]) {
+    memset(board, 0, sizeof(BlizPiece) * 64);
+    int rank = 7, file = 0;
+    for (const char *p = fen; *p && *p != ' '; p++) {
+        if (*p == '/') { rank--; file = 0; }
+        else if (*p >= '1' && *p <= '8') { file += (*p - '0'); }
+        else {
+            int sq = rank * 8 + file;
+            board[sq].type = toupper(*p);
+            board[sq].white = (*p >= 'A' && *p <= 'Z');
+            file++;
+        }
+    }
+}
+
+static int BlizSq(const char *name) {
+    if (!name || !name[0] || !name[1]) return -1;
+    int f = name[0] - 'a', r = name[1] - '1';
+    if (f < 0 || f > 7 || r < 0 || r > 7) return -1;
+    return r * 8 + f;
+}
+
+static bool BlizPathClear(BlizPiece board[64], int from, int to) {
+    int fr = from / 8, ff = from % 8, tr = to / 8, tf = to % 8;
+    int dr = (tr > fr) ? 1 : (tr < fr) ? -1 : 0;
+    int df = (tf > ff) ? 1 : (tf < ff) ? -1 : 0;
+    int r = fr + dr, f = ff + df;
+    while (r != tr || f != tf) {
+        if (board[r * 8 + f].type != 0) return false;
+        r += dr; f += df;
+    }
+    return true;
+}
+
+static bool BlizMoveValid(BlizPiece board[64], const char *uci, bool weWhite) {
+    if (strlen(uci) < 4) return false;
+    int from = BlizSq(uci), to = BlizSq(uci + 2);
+    if (from < 0 || to < 0) return false;
+    if (board[from].type == 0 || board[from].white != weWhite) return false;
+    if (board[to].type != 0 && board[to].white == weWhite) return false;
+
+    char pc = board[from].type;
+    int fr = from / 8, ff = from % 8, tr = to / 8, tf = to % 8;
+    int dr = abs(tr - fr), df = abs(tf - ff);
+
+    switch (pc) {
+        case 'N': return (dr == 2 && df == 1) || (dr == 1 && df == 2);
+        case 'B': return dr == df && dr > 0 && BlizPathClear(board, from, to);
+        case 'R': return (dr == 0 || df == 0) && (dr + df > 0) && BlizPathClear(board, from, to);
+        case 'Q': return ((dr == df) || (dr == 0 || df == 0)) && (dr + df > 0) && BlizPathClear(board, from, to);
+        case 'K': return dr <= 1 && df <= 1 && (dr + df > 0);
+        case 'P': {
+            bool empty = (board[to].type == 0);
+            bool enemy = (board[to].type != 0 && board[to].white != weWhite);
+            if (weWhite) {
+                if (df == 0 && tr == fr + 1 && empty) return true;
+                if (df == 0 && fr == 1 && tr == 3 && empty && board[2*8+ff].type == 0) return true;
+                if (df == 1 && tr == fr + 1 && enemy) return true;
+            } else {
+                if (df == 0 && tr == fr - 1 && empty) return true;
+                if (df == 0 && fr == 6 && tr == 4 && empty && board[5*8+ff].type == 0) return true;
+                if (df == 1 && tr == fr - 1 && enemy) return true;
+            }
+            return false;
+        }
+        default: return false;
+    }
+}
+
+static int BlizPieceVal(char t) {
+    switch (t) {
+        case 'P': return 1; case 'N': return 3; case 'B': return 3;
+        case 'R': return 5; case 'Q': return 9; case 'K': return 100;
+        default: return 0;
+    }
+}
+
+static bool BlizPawnAttacks(BlizPiece board[64], int sq, bool byWhite) {
+    int r = sq / 8, f = sq % 8;
+    if (byWhite) {
+        if (r > 0) {
+            if (f > 0 && board[(r-1)*8+(f-1)].type == 'P' && board[(r-1)*8+(f-1)].white) return true;
+            if (f < 7 && board[(r-1)*8+(f+1)].type == 'P' && board[(r-1)*8+(f+1)].white) return true;
+        }
+    } else {
+        if (r < 7) {
+            if (f > 0 && board[(r+1)*8+(f-1)].type == 'P' && !board[(r+1)*8+(f-1)].white) return true;
+            if (f < 7 && board[(r+1)*8+(f+1)].type == 'P' && !board[(r+1)*8+(f+1)].white) return true;
+        }
+    }
+    return false;
+}
+
+static bool BlizKnightAttacks(BlizPiece board[64], int sq, bool byWhite) {
+    int r = sq / 8, f = sq % 8;
+    static const int offs[8][2] = {{-2,-1},{-2,1},{-1,-2},{-1,2},{1,-2},{1,2},{2,-1},{2,1}};
+    for (int i = 0; i < 8; i++) {
+        int nr = r + offs[i][0], nf = f + offs[i][1];
+        if (nr >= 0 && nr <= 7 && nf >= 0 && nf <= 7) {
+            int s = nr * 8 + nf;
+            if (board[s].type == 'N' && board[s].white == byWhite) return true;
+        }
+    }
+    return false;
+}
+
+static bool BlizSanityOk(BlizPiece board[64], const char *uci, bool weWhite) {
+    int from = BlizSq(uci), to = BlizSq(uci + 2);
+    if (from < 0 || to < 0) return false;
+    int val = BlizPieceVal(board[from].type);
+    if (board[to].type != 0 && board[to].white != weWhite) {
+        if (BlizPieceVal(board[to].type) >= val) return true;
+    }
+    if (val > 1 && BlizPawnAttacks(board, to, !weWhite)) return false;
+    if (val > 3 && BlizKnightAttacks(board, to, !weWhite)) return false;
+    return true;
+}
+
+static bool BlizStyleFallback(const char *fen, void (*forwarded)(EngineLine *, int)) {
+    BlizLoadStyle();
+    if (!blizPieceMoves) return false;
+
+    BlizPiece board[64];
+    BlizParseBoard(fen, board);
+    const char *sp = strchr(fen, ' ');
+    bool weWhite = (sp && *(sp + 1) == 'w');
+
+    struct StyleCand { std::string uci; int freq; int heat; };
+    std::vector<StyleCand> cands;
+
+    for (int sq = 0; sq < 64; sq++) {
+        if (board[sq].type == 0 || board[sq].white != weWhite) continue;
+
+        char pk[3] = { (char)(weWhite ? 'w' : 'b'), board[sq].type, 0 };
+        NSString *pieceKey = [NSString stringWithUTF8String:pk];
+
+        char sn[3] = { (char)('a' + sq % 8), (char)('1' + sq / 8), 0 };
+        NSString *sqKey = [NSString stringWithUTF8String:sn];
+
+        NSDictionary *pmData = blizPieceMoves[pieceKey];
+        if (!pmData) continue;
+        NSDictionary *sqMoves = pmData[sqKey];
+        if (!sqMoves) continue;
+
+        for (NSString *uciStr in sqMoves) {
+            const char *uci = [uciStr UTF8String];
+            int freq = [sqMoves[uciStr] intValue];
+
+            if (!BlizMoveValid(board, uci, weWhite)) continue;
+            if (!BlizSanityOk(board, uci, weWhite)) continue;
+
+            int heat = 0;
+            NSArray *hm = blizHeatmaps[pieceKey];
+            if (hm) {
+                int destSq = BlizSq(uci + 2);
+                if (destSq >= 0 && destSq < 64 && destSq < (int)[hm count])
+                    heat = [[hm objectAtIndex:destSq] intValue];
+            }
+            cands.push_back({[uciStr UTF8String], freq, heat});
+        }
+    }
+
+    if (cands.empty()) return false;
+
+    std::sort(cands.begin(), cands.end(), [](const StyleCand &a, const StyleCand &b) {
+        return (a.freq * 10 + a.heat) > (b.freq * 10 + b.heat);
+    });
+
+    int topN = std::min((int)cands.size(), 10);
+    int totalW = 0;
+    for (int i = 0; i < topN; i++) totalW += cands[i].freq;
+
+    std::string chosen = cands[0].uci;
+    if (totalW > 0) {
+        int pick = arc4random_uniform(totalW);
+        int cum = 0;
+        for (int i = 0; i < topN; i++) {
+            cum += cands[i].freq;
+            if (pick < cum) { chosen = cands[i].uci; break; }
+        }
+    }
+
+    int lineCount = std::min((int)cands.size(), 2);
+    EngineLine lines[2] = {};
+    strlcpy(lines[0].move, chosen.c_str(), sizeof(lines[0].move));
+    lines[0].value = cands[0].freq;
+    if (lineCount > 1) {
+        int idx2 = (cands[0].uci == chosen) ? 1 : 0;
+        strlcpy(lines[1].move, cands[idx2].uci.c_str(), sizeof(lines[1].move));
+        lines[1].value = cands[idx2].freq;
+    }
+
+    NSLog(@"[Bliz/Style] %s (from %d candidates, top=%s freq=%d)",
+          chosen.c_str(), (int)cands.size(), cands[0].uci.c_str(), cands[0].freq);
+    forwarded(lines, lineCount);
+    return true;
+}
+
 static BOOL CAPExternalJB18Move(const char *fen, int elo, std::string &bestMove) {
     if (!fen) return NO;
     JB18EloParams ep = JB18InterpolateElo(elo);
@@ -6207,7 +6412,10 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
         NSString *blizKey = [NSString stringWithUTF8String:epd.c_str()];
         NSDictionary *blizMoves = blizDB ? blizDB[blizKey] : nil;
         if (!blizMoves || ![blizMoves isKindOfClass:[NSDictionary class]] || blizMoves.count == 0) {
-            NSLog(@"[Bliz] Position not in database — no move");
+            NSLog(@"[Bliz] Position not in database — trying style fallback");
+            if (!BlizStyleFallback(fen, forwarded)) {
+                NSLog(@"[Bliz] No move from DB or style fallback");
+            }
             return;
         }
         struct BlizCandidate { std::string uci; int weight; };

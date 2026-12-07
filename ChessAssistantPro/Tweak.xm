@@ -4361,13 +4361,13 @@ static const char *HECoreChooseMove(const char *fen, int ply, int elo) {
     int k=HEPick(selectedLaw.data(),n);
     if(k<0)k=0;
 
-    // Detection governor v3: per-move random downgrade + hard CPL enforcement.
-    // Key insight: chesscheatdetector uses its OWN Stockfish 17.1 at depth 12,
-    // so a 5-15cp dodge may still be counted as top1. Force 30-50cp+ minimum.
+    // Detection governor v5: randomized candidate selection + lower CPL floor
+    // v4 failed: 60cp minimum found no candidates in quiet positions.
+    // v5: randomized findMove, lower minDodgeCp (25-40cp), flat downgradeP 0.95.
     {
         double dgEloFrac = std::max(0.0, std::min(1.0, (elo - 800.0) / 2400.0));
-        int minDodgeCp = (int)(80 - 30 * dgEloFrac);   // 80cp at 800, 50cp at 3200
-        int maxDodgeCp = (int)(250 - 100 * dgEloFrac); // 250cp at 800, 150cp at 3200
+        int minDodgeCp = (int)(40 - 15 * dgEloFrac);   // 40cp at 800, 25cp at 3200
+        int maxDodgeCp = (int)(200 - 70 * dgEloFrac);  // 200cp at 800, 130cp at 3200
 
     if (n > 1) {
         int cpLoss = std::max(0, HEL[0].cp - HEL[k].cp);
@@ -4376,27 +4376,26 @@ static const char *HECoreChooseMove(const char *fen, int ply, int elo) {
         bool isCritical = (n >= 2 && (HEL[0].cp - HEL[1].cp) >= 50);
 
         auto findMove = [&](int minCp, int maxCp) -> int {
+            std::vector<int> cands;
             for (int i = 1; i < n; i++) {
                 int loss = std::max(0, HEL[0].cp - HEL[i].cp);
-                if (loss >= minCp && loss <= maxCp && winLoss[i] < 50.0) return i;
+                if (loss >= minCp && loss <= maxCp && winLoss[i] < 50.0) cands.push_back(i);
             }
-            return -1;
+            if (cands.empty()) return -1;
+            return cands[(int)(HEFrand() * cands.size()) % (int)cands.size()];
         };
 
-        double downgradeP = 0.92;
+        double downgradeP = 0.95;
         if (HES.dgScoredMoves >= 2) {
             double projTop1 = (double)(HES.dgTop1Count + (isTop1?1:0)) / (HES.dgScoredMoves + 1);
-            if (projTop1 > HES.dgTargetTop1Rate) {
-                downgradeP = std::min(0.98, downgradeP + 0.10 * (projTop1 - HES.dgTargetTop1Rate) / 0.10);
-            } else if (projTop1 < HES.dgTargetTop1Rate * 0.70) {
-                downgradeP = std::max(0.55, downgradeP - 0.15);
-            }
+            if (projTop1 > HES.dgTargetTop1Rate + 0.05)
+                downgradeP = 0.98;
         }
 
         if (isTop1 && HEFrand() < downgradeP) {
             int alt = findMove(minDodgeCp, maxDodgeCp);
-            if (alt < 0) alt = findMove(35, maxDodgeCp * 2);
-            if (alt < 0) alt = findMove(15, 350);
+            if (alt < 0) alt = findMove(15, maxDodgeCp * 2);
+            if (alt < 0) alt = findMove(10, 400);
             if (alt < 0 && n >= 2) alt = 1;
             if (alt >= 0) {
                 NSLog(@"[ChessAssistantPro] DG: downgrade %s→%s (%dcp, p=%.0f%%)",
@@ -6170,12 +6169,11 @@ done:
     // ELO-scaled window: humans at all levels consider imperfect moves
     // Low ELO: wide natural window already. High ELO: widen to at least 80cp
     double eloFrac = std::max(0.0, std::min(1.0, (elo - 800.0) / 2400.0));
-    int dgMinWindow = (int)(120 - 40 * eloFrac); // 120cp at 800, 80cp at 3200
+    int dgMinWindow = (int)(160 - 60 * eloFrac); // 160cp at 800, 120cp at 3200
     int dgWindow = std::max(ep.window, dgMinWindow + (int)(arc4random_uniform(30)));
     double tau = (0.08 + 0.04 * jb18.moodAlpha[2]) * JB18BrainTauMult(elo);
-    // ELO-scaled tau floor: low ELO = more variation, high ELO = still some
-    double tauFloor = 0.10 - 0.04 * eloFrac; // 0.10 at 800, 0.06 at 3200
-    if (tau < tauFloor) tau = tauFloor + ((double)arc4random() / UINT32_MAX) * 0.03;
+    double tauFloor = 0.18 - 0.06 * eloFrac; // 0.18 at 800, 0.14 at 3200
+    if (tau < tauFloor) tau = tauFloor + ((double)arc4random() / UINT32_MAX) * 0.05;
     double brainA = JB18BrainAmplitude(elo);
     double brainRisk = JB18BrainRisk(elo);
 
@@ -6264,10 +6262,10 @@ done:
         }
     }
 
-    // Detection governor v3: per-move random downgrade + hard CPL enforcement
-    // Key insight: chesscheatdetector uses its OWN Stockfish 17.1 at depth 12,
-    // so a 5-15cp dodge from JB18 may still be counted as top1 by their engine.
-    // Fix: force SUBSTANTIAL CPL (25-80cp minimum) so the move is clearly not #1.
+    // Detection governor v5: randomized candidate selection + lower CPL floor + higher tau
+    // v4 failed: 60cp minimum found no candidates in quiet positions at high ELO.
+    // v5: collect ALL candidates in CPL range and pick randomly (not forward-first),
+    // lower minDodgeCp to 25-40cp, raise Boltzmann tau floor so base engine is less top1.
     if (scoredMoves.size() >= 2) {
         bool isTop1 = (bestMove == scoredMoves[0].first);
         int pickedScore = 0;
@@ -6277,38 +6275,31 @@ done:
         int cpLoss = std::max(0, bestScoreVal - pickedScore);
         bool isCritical = (scoredMoves[0].second - scoredMoves[1].second) >= 50;
 
-        // Helper: find a move with loss in [minCp, maxCp]
         auto findMove = [&](int minCp, int maxCp) -> int {
+            std::vector<int> cands;
             for (size_t i = 1; i < scoredMoves.size(); i++) {
                 int loss = bestScoreVal - scoredMoves[i].second;
-                if (loss >= minCp && loss <= maxCp) return (int)i;
+                if (loss >= minCp && loss <= maxCp) cands.push_back((int)i);
             }
-            return -1;
+            if (cands.empty()) return -1;
+            return cands[arc4random_uniform((uint32_t)cands.size())];
         };
 
-        // ELO-scaled minimum CPL for dodges — high enough that
-        // chesscheatdetector's OWN Stockfish 17.1 at depth 12 won't count as top1.
-        // Previous 30cp was too low; engines agree on best moves within ~30cp.
-        int minDodgeCp = (int)(80 - 30 * eloFrac);  // 80cp at 800, 50cp at 3200
-        int maxDodgeCp = (int)(250 - 100 * eloFrac); // 250cp at 800, 150cp at 3200
+        int minDodgeCp = (int)(40 - 15 * eloFrac);  // 40cp at 800, 25cp at 3200
+        int maxDodgeCp = (int)(200 - 70 * eloFrac);  // 200cp at 800, 130cp at 3200
         bool origIsTop1 = isTop1;
 
-        // Per-move random downgrade: base 0.92 accounts for ~30% dodge failure
-        // rate, giving effective ~64% dodge → ~36% top1 on natural-top1 moves.
-        double downgradeP = 0.92;
+        double downgradeP = 0.95;
         if (jb18.dgScoredMoves >= 2) {
             double projTop1 = (double)(jb18.dgTop1Count + (isTop1?1:0)) / (jb18.dgScoredMoves + 1);
-            if (projTop1 > jb18.dgTargetTop1Rate) {
-                downgradeP = std::min(0.98, downgradeP + 0.10 * (projTop1 - jb18.dgTargetTop1Rate) / 0.10);
-            } else if (projTop1 < jb18.dgTargetTop1Rate * 0.70) {
-                downgradeP = std::max(0.55, downgradeP - 0.15);
-            }
+            if (projTop1 > jb18.dgTargetTop1Rate + 0.05)
+                downgradeP = 0.98;
         }
 
         if (isTop1 && (double)arc4random() / UINT32_MAX < downgradeP) {
             int alt = findMove(minDodgeCp, maxDodgeCp);
-            if (alt < 0) alt = findMove(35, maxDodgeCp * 2);
-            if (alt < 0) alt = findMove(15, 350);
+            if (alt < 0) alt = findMove(15, maxDodgeCp * 2);
+            if (alt < 0) alt = findMove(10, 400);
             if (alt < 0 && scoredMoves.size() >= 2) alt = 1;
             if (alt >= 0) {
                 std::string oldMove = bestMove;

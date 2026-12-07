@@ -6006,35 +6006,6 @@ static void BlizLoadDB(void) {
     NSLog(@"[Bliz] Loaded %lu positions", (unsigned long)[blizDB count]);
 }
 
-static std::string BlizLookup(const char *fen) {
-    BlizLoadDB();
-    if (!blizDB) return "";
-    std::string epd = JB18FenToEPD(fen);
-    NSString *key = [NSString stringWithUTF8String:epd.c_str()];
-    NSDictionary *moves = blizDB[key];
-    if (!moves || ![moves isKindOfClass:[NSDictionary class]] || moves.count == 0) return "";
-
-    int totalWeight = 0;
-    for (NSString *uci in moves) {
-        totalWeight += [moves[uci] intValue];
-    }
-    if (totalWeight <= 0) return "";
-
-    int pick = arc4random_uniform(totalWeight);
-    int cumulative = 0;
-    for (NSString *uci in moves) {
-        cumulative += [moves[uci] intValue];
-        if (pick < cumulative) {
-            NSLog(@"[Bliz] EPD=%@ → %@ (weight %d/%d, %lu candidates)",
-                  key, uci, [moves[uci] intValue], totalWeight,
-                  (unsigned long)moves.count);
-            return [uci UTF8String];
-        }
-    }
-    NSString *fallback = [[moves allKeys] firstObject];
-    return fallback ? [fallback UTF8String] : "";
-}
-
 static BOOL CAPExternalJB18Move(const char *fen, int elo, std::string &bestMove) {
     if (!fen) return NO;
     JB18EloParams ep = JB18InterpolateElo(elo);
@@ -6697,21 +6668,46 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
     }
     if (!position) { originalEngineGo(fen, arg1, arg2, arg3, forwarded); return; }
     if (useBliz) {
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
-            if (engineGeneration.load() != request) return;
-            std::string blizMove = BlizLookup(position.UTF8String);
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (engineGeneration.load() != request) return;
-                if (blizMove.empty()) {
-                    NSLog(@"[Bliz] Position not in database — no move");
-                    return;
-                }
-                EngineLine result = {};
-                strlcpy(result.move, blizMove.c_str(), sizeof(result.move));
-                result.value = 50;
-                forwarded(&result, 1);
-            });
-        });
+        BlizLoadDB();
+        std::string epd = JB18FenToEPD(fen);
+        NSString *blizKey = [NSString stringWithUTF8String:epd.c_str()];
+        NSDictionary *blizMoves = blizDB ? blizDB[blizKey] : nil;
+        if (!blizMoves || ![blizMoves isKindOfClass:[NSDictionary class]] || blizMoves.count == 0) {
+            NSLog(@"[Bliz] Position not in database — no move");
+            return;
+        }
+        struct BlizCandidate { std::string uci; int weight; };
+        std::vector<BlizCandidate> blizCandidates;
+        int blizTotal = 0;
+        for (NSString *uci in blizMoves) {
+            int w = [blizMoves[uci] intValue];
+            blizCandidates.push_back({[uci UTF8String], w});
+            blizTotal += w;
+        }
+        std::sort(blizCandidates.begin(), blizCandidates.end(),
+                  [](const BlizCandidate &a, const BlizCandidate &b) { return a.weight > b.weight; });
+        int pick = arc4random_uniform(blizTotal);
+        int cum = 0;
+        std::string chosenMove;
+        for (auto &c : blizCandidates) {
+            cum += c.weight;
+            if (pick < cum && chosenMove.empty()) chosenMove = c.uci;
+        }
+        if (chosenMove.empty()) chosenMove = blizCandidates[0].uci;
+        int lineCount = std::min((int)blizCandidates.size(), 3);
+        EngineLine blizLines[3] = {};
+        strlcpy(blizLines[0].move, chosenMove.c_str(), sizeof(blizLines[0].move));
+        blizLines[0].value = (int)(blizCandidates[0].weight * 100.0 / blizTotal);
+        for (int i = 1; i < lineCount; i++) {
+            strlcpy(blizLines[i].move, blizCandidates[i].uci.c_str(), sizeof(blizLines[i].move));
+            blizLines[i].value = (int)(blizCandidates[i].weight * 100.0 / blizTotal);
+        }
+        NSLog(@"[Bliz] %@ → chosen=%s (%d candidates, top: %s %d%%, %s %d%%, %s %d%%)",
+              blizKey, chosenMove.c_str(), (int)blizCandidates.size(),
+              lineCount > 0 ? blizLines[0].move : "-", lineCount > 0 ? blizLines[0].value : 0,
+              lineCount > 1 ? blizLines[1].move : "-", lineCount > 1 ? blizLines[1].value : 0,
+              lineCount > 2 ? blizLines[2].move : "-", lineCount > 2 ? blizLines[2].value : 0);
+        forwarded(blizLines, lineCount);
         return;
     }
     if (useMaia3) {

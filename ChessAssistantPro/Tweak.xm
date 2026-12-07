@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
+#include <zlib.h>
 #include <atomic>
 #include <sstream>
 #include <string>
@@ -5977,25 +5978,48 @@ static std::string JB18BookLookup(const char *fen) {
 
 static NSDictionary *blizDB = nil;
 
+static NSData *BlizDecompressGzip(NSString *path) {
+    gzFile gz = gzopen([path fileSystemRepresentation], "rb");
+    if (!gz) return nil;
+    NSMutableData *result = [NSMutableData dataWithCapacity:1024 * 1024 * 64];
+    uint8_t buf[65536];
+    int n;
+    while ((n = gzread(gz, buf, sizeof(buf))) > 0)
+        [result appendBytes:buf length:n];
+    gzclose(gz);
+    return result.length > 0 ? result : nil;
+}
+
 static void BlizLoadDB(void) {
     if (blizDB) return;
     NSString *bundlePath = nil;
-    for (NSString *candidate in @[
+    NSArray *candidates = @[
+        @"/var/jb/Library/Application Support/ChessAssistantPro/bliz_db.json.gz",
+        @"/Library/Application Support/ChessAssistantPro/bliz_db.json.gz",
+        [[[NSBundle mainBundle] bundlePath] stringByAppendingPathComponent:@"bliz_db.json.gz"],
         @"/var/jb/Library/Application Support/ChessAssistantPro/bliz_db.json",
         @"/Library/Application Support/ChessAssistantPro/bliz_db.json",
         [[[NSBundle mainBundle] bundlePath] stringByAppendingPathComponent:@"bliz_db.json"]
-    ]) {
+    ];
+    for (NSString *candidate in candidates) {
         if ([[NSFileManager defaultManager] fileExistsAtPath:candidate]) {
             bundlePath = candidate;
             break;
         }
     }
     if (!bundlePath) {
-        NSLog(@"[Bliz] bliz_db.json not found");
+        NSLog(@"[Bliz] bliz_db.json(.gz) not found");
         return;
     }
-    NSData *data = [NSData dataWithContentsOfFile:bundlePath];
-    if (!data) { NSLog(@"[Bliz] Failed to read bliz_db.json"); return; }
+    NSLog(@"[Bliz] Loading from %@...", bundlePath);
+    NSData *data = nil;
+    if ([bundlePath hasSuffix:@".gz"]) {
+        data = BlizDecompressGzip(bundlePath);
+        if (!data) { NSLog(@"[Bliz] Failed to decompress %@", bundlePath); return; }
+    } else {
+        data = [NSData dataWithContentsOfFile:bundlePath];
+        if (!data) { NSLog(@"[Bliz] Failed to read %@", bundlePath); return; }
+    }
     NSError *err = nil;
     id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:&err];
     if (err || ![parsed isKindOfClass:[NSDictionary class]]) {
@@ -6003,7 +6027,7 @@ static void BlizLoadDB(void) {
         return;
     }
     blizDB = parsed;
-    NSLog(@"[Bliz] Loaded %lu positions", (unsigned long)[blizDB count]);
+    NSLog(@"[Bliz] Loaded %lu positions from %@", (unsigned long)[blizDB count], [bundlePath lastPathComponent]);
 }
 
 static BOOL CAPExternalJB18Move(const char *fen, int elo, std::string &bestMove) {
@@ -6694,19 +6718,19 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
             if (pick < cum && chosenMove.empty()) chosenMove = c.uci;
         }
         if (chosenMove.empty()) chosenMove = blizCandidates[0].uci;
-        int lineCount = std::min((int)blizCandidates.size(), 3);
-        EngineLine blizLines[3] = {};
+        int lineCount = std::min((int)blizCandidates.size(), 2);
+        EngineLine blizLines[2] = {};
         strlcpy(blizLines[0].move, chosenMove.c_str(), sizeof(blizLines[0].move));
         blizLines[0].value = (int)(blizCandidates[0].weight * 100.0 / blizTotal);
-        for (int i = 1; i < lineCount; i++) {
-            strlcpy(blizLines[i].move, blizCandidates[i].uci.c_str(), sizeof(blizLines[i].move));
-            blizLines[i].value = (int)(blizCandidates[i].weight * 100.0 / blizTotal);
+        if (lineCount > 1) {
+            int secondIdx = (blizCandidates[0].uci == chosenMove) ? 1 : 0;
+            strlcpy(blizLines[1].move, blizCandidates[secondIdx].uci.c_str(), sizeof(blizLines[1].move));
+            blizLines[1].value = (int)(blizCandidates[secondIdx].weight * 100.0 / blizTotal);
         }
-        NSLog(@"[Bliz] %@ → chosen=%s (%d candidates, top: %s %d%%, %s %d%%, %s %d%%)",
+        NSLog(@"[Bliz] %@ → chosen=%s (%d in DB, line1: %s %d%%, line2: %s %d%%)",
               blizKey, chosenMove.c_str(), (int)blizCandidates.size(),
-              lineCount > 0 ? blizLines[0].move : "-", lineCount > 0 ? blizLines[0].value : 0,
-              lineCount > 1 ? blizLines[1].move : "-", lineCount > 1 ? blizLines[1].value : 0,
-              lineCount > 2 ? blizLines[2].move : "-", lineCount > 2 ? blizLines[2].value : 0);
+              blizLines[0].move, blizLines[0].value,
+              lineCount > 1 ? blizLines[1].move : "-", lineCount > 1 ? blizLines[1].value : 0);
         forwarded(blizLines, lineCount);
         return;
     }

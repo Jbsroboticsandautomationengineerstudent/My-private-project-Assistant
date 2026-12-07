@@ -12,7 +12,7 @@ include $(THEOS)/makefiles/common.mk
 TWEAK_NAME = ChessAssistantPro
 ChessAssistantPro_FILES = Tweak.xm
 ChessAssistantPro_FRAMEWORKS = Foundation UIKit CoreML QuartzCore
-ChessAssistantPro_LIBRARIES = substrate
+ChessAssistantPro_LIBRARIES = substrate z
 ChessAssistantPro_CFLAGS = -fobjc-arc -fblocks -I$(CURDIR)/.asset-cache/ort/ios-arm64/onnxruntime.framework/Headers
 ChessAssistantPro_CCFLAGS = -std=c++17
 ChessAssistantPro_LDFLAGS = -F$(CURDIR)/.asset-cache/ort/ios-arm64 -framework onnxruntime -Xlinker -rpath -Xlinker @executable_path/Frameworks

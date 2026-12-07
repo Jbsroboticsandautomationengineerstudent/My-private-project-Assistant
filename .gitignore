@@ -12,3 +12,4 @@ ChessAssistantPro/.git_backup/
 chess_dylib_strings.txt
 *.pgn
 ChessAssistantPro/bliz_db.json
+ChessAssistantPro/bliz_db.json.gz

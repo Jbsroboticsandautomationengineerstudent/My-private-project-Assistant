@@ -13,7 +13,7 @@ layout/var/jb/Library/*
 layout/var/jb/Library/Application Support/*
 !layout/var/jb/Library/Application Support/ChessAssistantPro/
 layout/var/jb/Library/Application Support/ChessAssistantPro/*
-!layout/var/jb/Library/Application Support/ChessAssistantPro/bliz_db.json
+!layout/var/jb/Library/Application Support/ChessAssistantPro/bliz_db.json.gz
 packages/
 __pycache__/
 *.pyc

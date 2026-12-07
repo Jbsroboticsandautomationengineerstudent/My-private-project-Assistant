@@ -18,6 +18,10 @@ PLAYERS = [
         "name": "Jumbo",
         "pgn": r"C:\Users\Administrator\Downloads\jumbo.pgn",
     },
+    {
+        "name": "MITerryble",
+        "pgn": r"C:\Users\Administrator\Downloads\miterryble_bullet_blitz.pgn",
+    },
 ]
 
 OUTPUT_JSON = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bliz_db.json")

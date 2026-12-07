@@ -26,6 +26,16 @@ PLAYERS = [
     {"match": "Morphy", "pgn": r"C:\Users\Administrator\Downloads\bliz_pgns\Morphy.pgn"},
     {"match": "Kasparov", "pgn": r"C:\Users\Administrator\Downloads\bliz_pgns\Kasparov.pgn"},
     {"match": "Carlsen", "pgn": r"C:\Users\Administrator\Downloads\bliz_pgns\Carlsen.pgn"},
+    {"match": "firouzja2003", "pgn": r"C:\Users\Administrator\Downloads\bliz_pgns\firouzja2003.pgn"},
+    {"match": "hikaru", "pgn": r"C:\Users\Administrator\Downloads\bliz_pgns\hikaru.pgn"},
+    {"match": "magnuscarlsen", "pgn": r"C:\Users\Administrator\Downloads\bliz_pgns\magnuscarlsen.pgn"},
+    {"match": "denlaz", "pgn": r"C:\Users\Administrator\Downloads\bliz_pgns\denlaz.pgn"},
+    {"match": "fabianocaruana", "pgn": r"C:\Users\Administrator\Downloads\bliz_pgns\fabianocaruana.pgn"},
+    {"match": "micki-taryan", "pgn": r"C:\Users\Administrator\Downloads\bliz_pgns\micki-taryan.pgn"},
+    {"match": "jefferyx", "pgn": r"C:\Users\Administrator\Downloads\bliz_pgns\jefferyx.pgn"},
+    {"match": "polish_fighter3000", "pgn": r"C:\Users\Administrator\Downloads\bliz_pgns\polish_fighter3000.pgn"},
+    {"match": "billiekimbah", "pgn": r"C:\Users\Administrator\Downloads\bliz_pgns\billiekimbah.pgn"},
+    {"match": "lyonbeast", "pgn": r"C:\Users\Administrator\Downloads\bliz_pgns\lyonbeast.pgn"},
 ]
 
 OUTPUT_JSON = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bliz_db.json")

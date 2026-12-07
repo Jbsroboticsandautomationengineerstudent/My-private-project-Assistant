@@ -1,0 +1,2 @@
+ChessAssistantPro/layout/Library/Application[[:space:]]Support/ChessAssistantPro/bliz_db.json.gz filter=lfs diff=lfs merge=lfs -text
+ChessAssistantPro/layout/var/jb/Library/Application[[:space:]]Support/ChessAssistantPro/bliz_db.json.gz filter=lfs diff=lfs merge=lfs -text

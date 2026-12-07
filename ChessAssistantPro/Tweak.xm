@@ -45,12 +45,8 @@
 extern char **environ;
 
 static NSString *const kModelPath = @"/var/jb/Library/Application Support/ChessAssistantPro/maia3_79m_int32.onnx";
-static NSString *const kAutoPlayKey = @"ChessAssistantPro_AutoPlay";
-static NSString *const kAutoPlayMinDelayKey = @"ChessAssistantPro_AutoPlayMinDelay";
-static NSString *const kAutoPlayMaxDelayKey = @"ChessAssistantPro_AutoPlayMaxDelay";
 static NSString *const kStrengthEloKey = @"ChessAssist_ELO";
 static NSString *const kGodEngineKey = @"godEngineChoice";
-static NSString *const kAutoEngineKey = @"ChessAssistantPro_AutoPlayEngine";
 static NSString *const kWinEveryGameKey = @"ChessAssistantPro_WinEveryGame";
 static const char *kStockfish19Path = "/var/jb/usr/bin/stockfish19";
 static const char *kTriumviratusPath = "/var/jb/usr/bin/triumviratus";
@@ -378,7 +374,6 @@ typedef void (*MaiaGoFn)(const char *, uintptr_t, uintptr_t, MaiaCallback);
 static MaiaGoFn originalMaiaGo = nullptr;
 static NSString *lastScheduledFEN = nil;
 static NSString *lastPlayedFEN = nil;
-static uint64_t autoPlayGeneration = 0; // Main queue only.
 
 static int CAPFenPly(const char *fen);
 int HESuggestThinkTimeMilliseconds(void);
@@ -419,21 +414,9 @@ static inline double CAPMaiaFrand(void) {
     return (double)arc4random() / (double)UINT32_MAX;
 }
 
-// Detect time control from user's configured auto-play delay settings
 static void CAPMaiaDetectTimeControl(void) {
-    double minDelay = [[NSUserDefaults standardUserDefaults]
-                       doubleForKey:@"ChessAssistantPro_AutoPlayMinDelay"];
-    if (minDelay <= 0) minDelay = 1.0;
-    if (minDelay < 0.5) {
-        gMaiaInitialTime = 60.0;
-        gMaiaIncrement = 0.0;
-    } else if (minDelay < 1.5) {
-        gMaiaInitialTime = 180.0;
-        gMaiaIncrement = 0.0;
-    } else {
-        gMaiaInitialTime = 600.0;
-        gMaiaIncrement = 0.0;
-    }
+    gMaiaInitialTime = 180.0;
+    gMaiaIncrement = 0.0;
 }
 
 // Weber-Fechner time budget: budget = (clock / moves_left) * complexity * urgency
@@ -564,28 +547,12 @@ static NSString *cachedGodMove = nil, *cachedGodFEN = nil;
 static NSInteger cachedGodChoice = -1;
 static NSString *CAPPositionKey(NSString *fen);
 
-static CAPAutoEngine CAPSelectedAutoEngine(void) {
-    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    if (![defaults objectForKey:kAutoEngineKey]) {
-        if ([defaults boolForKey:@"ChessAssist_UseMaia"]) return CAPAutoEngineMaia;
-        NSInteger godVal = [defaults integerForKey:kGodEngineKey];
-        return godVal == 4 ? CAPAutoEngineBliz :
-            godVal == 3 ? CAPAutoEngineMaia3 :
-            godVal == 2 ? CAPAutoEngineJB18 :
-            godVal == 1 ? CAPAutoEngineTriumviratus : CAPAutoEngineStockfish19;
-    }
-    NSInteger value = [defaults integerForKey:kAutoEngineKey];
-    return value >= CAPAutoEngineMaia && value <= CAPAutoEngineBliz ?
-        (CAPAutoEngine)value : CAPAutoEngineMaia;
-}
-
 static void CAPObservePosition(NSString *fen) {
     NSString *key = CAPPositionKey(fen);
     if (!key) return;
     dispatch_async(dispatch_get_main_queue(), ^{
         if (![lastObservedPosition isEqualToString:key]) {
             lastObservedPosition = [key copy];
-            ++autoPlayGeneration;
             lastScheduledFEN = nil;
             cachedMaiaMove = cachedMaiaFEN = nil;
             cachedGodMove = cachedGodFEN = nil;
@@ -616,23 +583,6 @@ static NSString *CAPPositionKey(NSString *fen) {
         if (part.length && fields.count < 4) [fields addObject:part];
     }
     return fields.count == 4 ? [fields componentsJoinedByString:@" "] : nil;
-}
-
-static BOOL CAPSourceEnabled(CAPMoveSource source) {
-    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    id assistantEnabled = [defaults objectForKey:@"ChessAssist_Enabled"];
-    if (assistantEnabled && ![assistantEnabled boolValue]) return NO;
-    CAPAutoEngine selected = CAPSelectedAutoEngine();
-    BOOL maiaSelected = [defaults boolForKey:@"ChessAssist_UseMaia"];
-    return source == CAPMoveSourceMaia ?
-        (selected == CAPAutoEngineMaia && maiaSelected) :
-        (selected != CAPAutoEngineMaia);
-}
-
-static double CAPDelay(NSString *key, double fallback) {
-    id stored = [[NSUserDefaults standardUserDefaults] objectForKey:key];
-    double value = stored ? [stored doubleValue] : fallback;
-    return isfinite(value) ? fmin(3.0, fmax(0.000001, value)) : fallback;
 }
 
 static BOOL CAPBoardMatchesPosition(id board, id game, NSString *positionKey) {
@@ -1480,203 +1430,6 @@ static NSString *CAPDeepVCName(UIViewController *vc, int depth) {
     return next ? CAPDeepVCName(next, depth + 1) : NSStringFromClass(vc.class);
 }
 
-static BOOL CAPAutoPlaySwiftBot(NSString *uci, NSString *fen) {
-    Class overlayClass = NSClassFromString(@"_TtC15SwiftChessBoard28PiecesOverlayWithTouchEvents");
-    Class pieceClass = NSClassFromString(@"_TtC15SwiftChessBoard9PieceView");
-    if (!overlayClass) { CAPToast(@"board class missing"); return NO; }
-    UIView *overlay = nil;
-    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-        if (![scene isKindOfClass:UIWindowScene.class] ||
-            scene.activationState != UISceneActivationStateForegroundActive) continue;
-        for (UIWindow *window in ((UIWindowScene *)scene).windows) {
-            overlay = CAPFindOverlay(window, overlayClass);
-            if (overlay) break;
-        }
-        if (overlay) break;
-    }
-    if (!overlay) { CAPToast(@"no board overlay found"); return NO; }
-    if (!CAPIsBotGameScreen(overlay)) { CAPToast([NSString stringWithFormat:@"not bot screen: %@", CAPDeepVCName(overlay.window.rootViewController, 0)]); return NO; }
-
-    int sf = [uci characterAtIndex:0] - 'a', sr = [uci characterAtIndex:1] - '1';
-    int df = [uci characterAtIndex:2] - 'a', dr = [uci characterAtIndex:3] - '1';
-    BOOL whiteToMove = [fen containsString:@" w "];
-    NSMutableArray *pieces = [NSMutableArray array];
-    if (pieceClass) CAPCollectPieces(overlay.superview ?: overlay, pieceClass, pieces);
-
-    BOOL flipped = !whiteToMove; // fallback: user is the side to move
-    BOOL decided = NO;
-    if (pieces.count) {
-        uint64_t fenMask = CAPFenMask(fen);
-        BOOL m0 = CAPPieceMask(pieces, overlay, NO) == fenMask;
-        BOOL m1 = CAPPieceMask(pieces, overlay, YES) == fenMask;
-        if (m0 != m1) { flipped = m1; decided = YES; }
-    }
-    if (decided && whiteToMove == flipped) {
-        CAPToast(@"not your turn on this board");
-        return NO;
-    }
-    CGFloat size = overlay.bounds.size.width;
-    CGPoint from = CAPSquareCenter(size, sf, sr, flipped);
-    CGPoint to = CAPSquareCenter(size, df, dr, flipped);
-    CAPToast([NSString stringWithFormat:@"dragging %@ (flip %d, pieces %lu)", uci, flipped, (unsigned long)pieces.count]);
-    // The board's own touch handlers implement drag (began on piece, moved, ended
-    // on target) via locationInView: only, so drag goes first; taps are the fallback.
-    CAPSyntheticMove(overlay, from, to, NO);
-
-    __weak UIView *weakOverlay = overlay;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 900 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-        UIView *o = weakOverlay;
-        if (!o.window || !pieceClass) return;
-        NSMutableArray *now = [NSMutableArray array];
-        CAPCollectPieces(o.superview ?: o, pieceClass, now);
-        BOOL stillThere = CAPPieceAt(now, o, sf, sr, flipped);
-        CAPToast(stillThere ? @"drag ignored, trying taps" : @"drag worked");
-        if (stillThere) CAPSyntheticMove(o, from, to, YES);
-    });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2200 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-        UIView *o = weakOverlay;
-        if (!o.window || !pieceClass) return;
-        NSMutableArray *now = [NSMutableArray array];
-        CAPCollectPieces(o.superview ?: o, pieceClass, now);
-        CAPToast([NSString stringWithFormat:@"%@ %@", uci, CAPPieceAt(now, o, sf, sr, flipped) ? @"NOT accepted" : @"accepted"]);
-    });
-    return YES;
-}
-
-static BOOL CAPAutoPlay(NSString *uci, NSString *fen, CAPMoveSource source) {
-    if (![[NSUserDefaults standardUserDefaults] boolForKey:kAutoPlayKey] ||
-        !CAPSourceEnabled(source) || [lastPlayedFEN isEqualToString:fen]) {
-        NSLog(@"[ChessAssistantPro] Auto-Play [selection] disabled, wrong engine, or position already attempted");
-        return NO;
-    }
-    int sf = [uci characterAtIndex:0] - 'a', sr = [uci characterAtIndex:1] - '1';
-    int df = [uci characterAtIndex:2] - 'a', dr = [uci characterAtIndex:3] - '1';
-    @try {
-        UIView *board = CAPVisibleBoardForFEN(fen);
-        if (!board) {
-            // Swift board: only supported for computer (bot) games.
-            if (CAPAutoPlaySwiftBot(uci, fen)) { lastPlayedFEN = [fen copy]; return YES; }
-            return NO;
-        }
-        BOOL whiteToMove = [fen containsString:@" w "];
-        SEL permission = whiteToMove ? @selector(allowUserToMakeWhiteMoves)
-                                     : @selector(allowUserToMakeBlackMoves);
-        if (![board respondsToSelector:permission] ||
-            !((BOOL (*)(id, SEL))objc_msgSend)(board, permission)) {
-            NSLog(@"[ChessAssistantPro] Auto-Play: player cannot move on this board");
-            return NO;
-        }
-        id game = ((id (*)(id, SEL))objc_msgSend)(board, @selector(chessGame));
-        SEL validMove = @selector(isValidMoveFromSourceRank:SourceFile:DestRank:DestFile:);
-        SEL initializer = @selector(initSR:SF:DR:DF:PP:);
-        Class moveClass = NSClassFromString(@"CHMoveSourceDestination");
-        if (!game || ![game respondsToSelector:validMove] || !moveClass ||
-            ![moveClass instancesRespondToSelector:initializer]) return NO;
-        // CHMoveSourceDestination's lanMove implementation adds 'a'/'1' to its
-        // stored file/rank, proving this app uses zero-based square values.
-        char sourceRank = (char)sr, sourceFile = (char)sf;
-        char destRank = (char)dr, destFile = (char)df;
-        char promotion = uci.length == 5 ? (char)[uci characterAtIndex:4] : -1;
-        if (promotion != -1 && whiteToMove) promotion = (char)toupper(promotion);
-        id candidate = ((id (*)(id, SEL, char, char, char, char, char))objc_msgSend)
-            ([moveClass alloc], initializer, sourceRank, sourceFile, destRank, destFile, promotion);
-        if (!candidate || ![candidate respondsToSelector:@selector(lanMove)] ||
-            ![CAPNormalizeMove(((id (*)(id, SEL))objc_msgSend)(candidate, @selector(lanMove)))
-                isEqualToString:uci]) {
-            NSLog(@"[ChessAssistantPro] Auto-Play: move encoding mismatch for %@", uci);
-            return NO;
-        }
-        if (!((BOOL (*)(id, SEL, char, char, char, char))objc_msgSend)
-              (game, validMove, sourceRank, sourceFile, destRank, destFile)) {
-            NSLog(@"[ChessAssistantPro] Auto-Play: %@ is not legal in live board", uci);
-            return NO;
-        }
-        NSString *before = CAPPositionKey(fen);
-        NSLog(@"[ChessAssistantPro] Auto-Play [direct] invoking CHBoardView for %@", uci);
-        ((void (*)(id, SEL, id, BOOL))objc_msgSend)
-            (board, @selector(makeMove:throughTouches:), candidate, NO);
-        lastPlayedFEN = [fen copy];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 400 * NSEC_PER_MSEC),
-                       dispatch_get_main_queue(), ^{
-            NSString *after = nil;
-            id currentGame = board.window ?
-                ((id (*)(id, SEL))objc_msgSend)(board, @selector(chessGame)) : nil;
-            if (currentGame && [currentGame respondsToSelector:@selector(fenForCurrentPosition:flipped:)])
-                after = ((id (*)(id, SEL, BOOL, BOOL))objc_msgSend)
-                    (currentGame, @selector(fenForCurrentPosition:flipped:), YES, NO);
-            if (!after && board.window &&
-                [board respondsToSelector:@selector(fenForCurrentPosition:flipped:)])
-                after = ((id (*)(id, SEL, BOOL, BOOL))objc_msgSend)
-                    (board, @selector(fenForCurrentPosition:flipped:), YES, NO);
-            NSString *position = [after isKindOfClass:NSString.class] ? CAPPositionKey(after) : nil;
-            NSLog(@"[ChessAssistantPro] Auto-Play [verify] %@ %@", uci,
-                  !position ? @"position unavailable" :
-                  ([position isEqualToString:before] ? @"unchanged" : @"advanced"));
-        });
-        return YES;
-    } @catch (NSException *exception) {
-        NSLog(@"[ChessAssistantPro] Auto-Play skipped: %@", exception);
-    }
-    return NO;
-}
-
-static void CAPScheduleAutoPlay(NSString *move, NSString *fen, CAPMoveSource source) {
-    NSString *uci = CAPNormalizeMove(move);
-    if (!fen.length || (uci.length != 4 && uci.length != 5)) {
-        if ([[NSUserDefaults standardUserDefaults] boolForKey:kAutoPlayKey])
-            NSLog(@"[ChessAssistantPro] Auto-Play [selection] missing FEN or invalid engine move %@", move);
-        return;
-    }
-    if ([uci characterAtIndex:0] < 'a' || [uci characterAtIndex:0] > 'h' ||
-        [uci characterAtIndex:2] < 'a' || [uci characterAtIndex:2] > 'h' ||
-        [uci characterAtIndex:1] < '1' || [uci characterAtIndex:1] > '8' ||
-        [uci characterAtIndex:3] < '1' || [uci characterAtIndex:3] > '8' ||
-        (uci.length == 5 && [@"qrbn" rangeOfString:[uci substringFromIndex:4]].location == NSNotFound)) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (![[NSUserDefaults standardUserDefaults] boolForKey:kAutoPlayKey] ||
-            !CAPSourceEnabled(source) || [lastPlayedFEN isEqualToString:fen] ||
-            [lastScheduledFEN isEqualToString:fen] ||
-            ![CAPPositionKey(fen) isEqualToString:lastObservedPosition]) return;
-        lastScheduledFEN = [fen copy];
-        uint64_t generation = ++autoPlayGeneration;
-        double minimum = CAPDelay(kAutoPlayMinDelayKey, 1.0);
-        double maximum = fmax(minimum, CAPDelay(kAutoPlayMaxDelayKey, 3.0));
-        // Use HE-computed timing when available (entropy-correlated, not uniform)
-        // Falls back to uniform if HE timing is not set
-        double delay;
-        if (gHESuggestedDelay > 0.05) {
-            delay = gHESuggestedDelay;
-            // Clamp to user's configured range but keep entropy correlation
-            delay = fmax(minimum, fmin(maximum * 1.5, delay));
-            gHESuggestedDelay = 0;
-        } else {
-            int heMs = HESuggestThinkTimeMilliseconds();
-            if (heMs > 50) {
-                delay = (double)heMs / 1000.0;
-                delay = fmax(minimum, fmin(maximum * 1.5, delay));
-            } else {
-                double fraction = (double)arc4random() / (double)UINT32_MAX;
-                delay = minimum + fraction * (maximum - minimum);
-            }
-        }
-        NSLog(@"[ChessAssistantPro] Auto-Play queued %@ in %.3f s", uci, delay);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            if (generation != autoPlayGeneration) return;
-            if (!CAPAutoPlay(uci, fen, source)) lastScheduledFEN = nil;
-        });
-    });
-}
-
-static void CAPScheduleCachedMove(void) {
-    if (![[NSUserDefaults standardUserDefaults] boolForKey:kAutoPlayKey]) return;
-    CAPAutoEngine selected = CAPSelectedAutoEngine();
-    if (selected == CAPAutoEngineMaia)
-        CAPScheduleAutoPlay(cachedMaiaMove, cachedMaiaFEN, CAPMoveSourceMaia);
-    else if (cachedGodChoice == (selected == CAPAutoEngineTriumviratus ? 1 : 0))
-        CAPScheduleAutoPlay(cachedGodMove, cachedGodFEN, CAPMoveSourceGod);
-}
-
 static void CAPRememberMove(NSString *move, NSString *fen, CAPMoveSource source) {
     if (!move.length || !fen.length) return;
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -1687,7 +1440,6 @@ static void CAPRememberMove(NSString *move, NSString *fen, CAPMoveSource source)
             cachedGodMove = [move copy]; cachedGodFEN = [fen copy];
             cachedGodChoice = [[NSUserDefaults standardUserDefaults] integerForKey:kGodEngineKey];
         }
-        CAPScheduleAutoPlay(move, fen, source);
     });
 }
 
@@ -6669,15 +6421,18 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
     }
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     int requestedElo = CAPRequestedStockfishElo();
-    CAPAutoEngine selectedEngine = [defaults boolForKey:kAutoPlayKey] &&
-        CAPSelectedAutoEngine() != CAPAutoEngineMaia ?
-        CAPSelectedAutoEngine() : CAPAutoEngineStockfish19;
     NSInteger godVal = [defaults integerForKey:kGodEngineKey];
-    if (!([defaults boolForKey:kAutoPlayKey] && CAPSelectedAutoEngine() != CAPAutoEngineMaia)) {
-        if (godVal == 4) selectedEngine = CAPAutoEngineBliz;
-        else if (godVal == 3) selectedEngine = CAPAutoEngineMaia3;
-        else if (godVal == 2) selectedEngine = CAPAutoEngineJB18;
-        else if (godVal == 1) selectedEngine = CAPAutoEngineTriumviratus;
+    CAPAutoEngine selectedEngine;
+    if (godVal == 4) {
+        selectedEngine = CAPAutoEngineBliz;
+    } else if (godVal == 3) {
+        selectedEngine = CAPAutoEngineMaia3;
+    } else if (godVal == 2) {
+        selectedEngine = CAPAutoEngineJB18;
+    } else if (godVal == 1) {
+        selectedEngine = CAPAutoEngineTriumviratus;
+    } else {
+        selectedEngine = CAPAutoEngineStockfish19;
     }
     CAPActiveEngine = selectedEngine;
     BOOL useBliz = selectedEngine == CAPAutoEngineBliz;
@@ -6820,8 +6575,6 @@ static UIButton *CAPFindPauseButton(UIView *view) {
     return nil;
 }
 
-static char kAutoPlayRowKey, kAutoEngineRowKey, kDelayRowKey,
-            kMinDelayFieldKey, kMaxDelayFieldKey;
 static char kGodEngineRowKey, kStockfishSkillRowKey, kStockfishSkillLabelKey;
 static char kMaia3RatingRowKey, kMaia3RatingLabelKey;
 static char kWinEveryGameRowKey;
@@ -6833,138 +6586,6 @@ static UISegmentedControl *CAPFindSegment(UIView *view) {
         if (found) return found;
     }
     return nil;
-}
-
-static void CAPSyncEngineChoiceUI(id panel) {
-    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    CAPAutoEngine selected = CAPSelectedAutoEngine();
-    if (selected != CAPAutoEngineMaia) {
-        NSInteger godIdx = selected == CAPAutoEngineBliz ? 4 :
-            selected == CAPAutoEngineMaia3 ? 3 :
-            selected == CAPAutoEngineJB18 ? 2 :
-            selected == CAPAutoEngineTriumviratus ? 1 : 0;
-        [defaults setInteger:godIdx forKey:kGodEngineKey];
-    }
-    if (![panel isKindOfClass:UIView.class]) return;
-    UIView *godRow = objc_getAssociatedObject(panel, &kGodEngineRowKey);
-    UISegmentedControl *god = godRow ? CAPFindSegment(godRow) : nil;
-    if (god) {
-        NSInteger godIdx = selected == CAPAutoEngineBliz ? 4 :
-            selected == CAPAutoEngineMaia3 ? 3 :
-            selected == CAPAutoEngineJB18 ? 2 :
-            selected == CAPAutoEngineTriumviratus ? 1 : 0;
-        god.selectedSegmentIndex = godIdx;
-    }
-    UIView *autoRow = objc_getAssociatedObject(panel, &kAutoEngineRowKey);
-    UISegmentedControl *autoChoice = autoRow ? CAPFindSegment(autoRow) : nil;
-    if (autoChoice) autoChoice.selectedSegmentIndex = selected;
-    // The original assistant fetches recommendations from its board layout
-    // hooks. Refresh after an engine switch so this position gets a new arrow.
-    UIView *board = CAPVisibleSwiftBoard();
-    if (board) { [board setNeedsLayout]; [board layoutIfNeeded]; }
-}
-
-static NSString *CAPDelayText(double seconds) {
-    NSMutableString *text = [[NSString stringWithFormat:@"%.6f", seconds] mutableCopy];
-    while ([text hasSuffix:@"0"]) [text deleteCharactersInRange:NSMakeRange(text.length - 1, 1)];
-    if ([text hasSuffix:@"."]) [text deleteCharactersInRange:NSMakeRange(text.length - 1, 1)];
-    return text;
-}
-
-static UITextField *CAPDelayField(id panel, NSString *placeholder, double value, NSInteger tag) {
-    UITextField *field = [[UITextField alloc] initWithFrame:CGRectZero];
-    field.tag = tag;
-    field.text = CAPDelayText(value);
-    field.placeholder = placeholder;
-    field.keyboardType = UIKeyboardTypeDecimalPad;
-    field.textAlignment = NSTextAlignmentCenter;
-    field.font = [UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightMedium];
-    field.textColor = UIColor.labelColor;
-    field.backgroundColor = UIColor.tertiarySystemFillColor;
-    field.layer.cornerRadius = 7;
-    [field.widthAnchor constraintEqualToConstant:64].active = YES;
-    [field.heightAnchor constraintEqualToConstant:32].active = YES;
-    [field addTarget:panel action:@selector(cap_delayChanged:)
-        forControlEvents:UIControlEventEditingDidEnd];
-    UIToolbar *toolbar = [[UIToolbar alloc] initWithFrame:CGRectMake(0, 0, 320, 44)];
-    UIBarButtonItem *space = [[UIBarButtonItem alloc]
-        initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil];
-    UIBarButtonItem *done = [[UIBarButtonItem alloc]
-        initWithBarButtonSystemItem:UIBarButtonSystemItemDone
-        target:panel action:@selector(cap_delayDone:)];
-    toolbar.items = @[space, done];
-    field.inputAccessoryView = toolbar;
-    return field;
-}
-
-static void CAPInsertAutoPlay(id panel) {
-    if (![panel isKindOfClass:UIView.class]) return;
-    UIView *existing = objc_getAssociatedObject(panel, &kAutoPlayRowKey);
-    UIView *delayRow = objc_getAssociatedObject(panel, &kDelayRowKey);
-    if ([existing isDescendantOfView:(UIView *)panel] &&
-        [delayRow isDescendantOfView:(UIView *)panel]) return;
-    UIButton *pause = CAPFindPauseButton((UIView *)panel);
-    if (!pause) return;
-    UIView *child = pause;
-    UIStackView *stack = nil;
-    while (child.superview) {
-        UIView *parent = child.superview;
-        if ([parent isKindOfClass:UIStackView.class] &&
-            [((UIStackView *)parent).arrangedSubviews containsObject:child]) {
-            stack = (UIStackView *)parent;
-            break;
-        }
-        child = parent;
-    }
-    if (!stack || ![panel respondsToSelector:@selector(switchOn:sel:)] ||
-        ![panel respondsToSelector:@selector(rowTitle:control:)]) return;
-    NSUInteger index = [stack.arrangedSubviews indexOfObject:child];
-    if (index == NSNotFound) return;
-    UIView *autoEngineRow = objc_getAssociatedObject(panel, &kAutoEngineRowKey);
-    if (![autoEngineRow isDescendantOfView:(UIView *)panel]) {
-        UISegmentedControl *choice = [[UISegmentedControl alloc]
-            initWithItems:@[@"Maia", @"SF 19", @"Trium", @"JB-18"]];
-        choice.selectedSegmentIndex = CAPSelectedAutoEngine();
-        [choice addTarget:panel action:@selector(cap_autoEngineChanged:)
-             forControlEvents:UIControlEventValueChanged];
-        if ([panel respondsToSelector:@selector(styleSeg:)])
-            ((void (*)(id, SEL, id))objc_msgSend)(panel, @selector(styleSeg:), choice);
-        UIView *row = ((id (*)(id, SEL, id, id))objc_msgSend)
-            (panel, @selector(rowTitle:control:), @"Auto Engine", choice);
-        if (![row isKindOfClass:UIView.class]) return;
-        [stack insertArrangedSubview:row atIndex:index++];
-        objc_setAssociatedObject(panel, &kAutoEngineRowKey, row, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-    if (![existing isDescendantOfView:(UIView *)panel]) {
-        UISwitch *toggle = ((id (*)(id, SEL, BOOL, SEL))objc_msgSend)
-            (panel, @selector(switchOn:sel:),
-             [[NSUserDefaults standardUserDefaults] boolForKey:kAutoPlayKey],
-             @selector(cap_autoPlayChanged:));
-        UIView *row = ((id (*)(id, SEL, id, id))objc_msgSend)
-            (panel, @selector(rowTitle:control:), @"Auto-Play", toggle);
-        if (![row isKindOfClass:UIView.class]) return;
-        [stack insertArrangedSubview:row atIndex:index++];
-        objc_setAssociatedObject(panel, &kAutoPlayRowKey, row, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-    if (![delayRow isDescendantOfView:(UIView *)panel]) {
-        UITextField *minimum = CAPDelayField(panel, @"Min", CAPDelay(kAutoPlayMinDelayKey, 1.0), 1);
-        UITextField *maximum = CAPDelayField(panel, @"Max", CAPDelay(kAutoPlayMaxDelayKey, 3.0), 2);
-        UILabel *separator = [[UILabel alloc] initWithFrame:CGRectZero];
-        separator.text = @"–";
-        separator.textColor = UIColor.secondaryLabelColor;
-        UIStackView *range = [[UIStackView alloc]
-            initWithArrangedSubviews:@[minimum, separator, maximum]];
-        range.axis = UILayoutConstraintAxisHorizontal;
-        range.alignment = UIStackViewAlignmentCenter;
-        range.spacing = 5;
-        UIView *row = ((id (*)(id, SEL, id, id))objc_msgSend)
-            (panel, @selector(rowTitle:control:), @"Delay (s)", range);
-        if (![row isKindOfClass:UIView.class]) return;
-        [stack insertArrangedSubview:row atIndex:index];
-        objc_setAssociatedObject(panel, &kDelayRowKey, row, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(panel, &kMinDelayFieldKey, minimum, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(panel, &kMaxDelayFieldKey, maximum, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
 }
 
 static void CAPInsertGodEngine(id panel) {
@@ -7212,7 +6833,6 @@ static void CAPInstallDumpGesture(id panel) {
     CAPConfigureEloSlider(self);
     CAPInsertGodEngine(self);
     CAPInsertStockfishSkill(self);
-    CAPInsertAutoPlay(self);
     CAPInsertWinEveryGame(self);
     CAPInstallDumpGesture(self);
 }
@@ -7221,7 +6841,6 @@ static void CAPInstallDumpGesture(id panel) {
     CAPConfigureEloSlider(self);
     CAPInsertGodEngine(self);
     CAPInsertStockfishSkill(self);
-    CAPInsertAutoPlay(self);
     CAPInsertWinEveryGame(self);
     CAPInstallDumpGesture(self);
 }
@@ -7242,7 +6861,7 @@ static void CAPInstallDumpGesture(id panel) {
     CAPSetEloPanelLabels(self, elo);
     CAPUpdateStockfishSkillUI(self, elo);
     engineGeneration.fetch_add(1);
-    ++autoPlayGeneration;
+
     lastScheduledFEN = nil;
     lastPlayedFEN = nil;
     cachedGodMove = cachedGodFEN = nil;
@@ -7275,37 +6894,15 @@ static void CAPInstallDumpGesture(id panel) {
 }
 - (void)swMaia:(UISwitch *)sender {
     %orig;
-    if ([[NSUserDefaults standardUserDefaults] boolForKey:kAutoPlayKey]) {
-        NSInteger godVal = [[NSUserDefaults standardUserDefaults] integerForKey:kGodEngineKey];
-        CAPAutoEngine selected = sender.on ? CAPAutoEngineMaia :
-            (godVal == 2 ? CAPAutoEngineJB18 :
-             godVal == 1 ? CAPAutoEngineTriumviratus : CAPAutoEngineStockfish19);
-        [[NSUserDefaults standardUserDefaults] setInteger:selected forKey:kAutoEngineKey];
-        CAPSyncEngineChoiceUI(self);
-        ++autoPlayGeneration;
-        lastScheduledFEN = nil;
-        lastPlayedFEN = nil;
-        CAPScheduleCachedMove();
-    }
 }
 %new
 - (void)cap_godEngineChanged:(UISegmentedControl *)sender {
     [[NSUserDefaults standardUserDefaults] setInteger:sender.selectedSegmentIndex
                                                forKey:kGodEngineKey];
-    if ([[NSUserDefaults standardUserDefaults] boolForKey:kAutoPlayKey]) {
-        CAPAutoEngine eng = sender.selectedSegmentIndex == 4 ? CAPAutoEngineBliz :
-            sender.selectedSegmentIndex == 3 ? CAPAutoEngineMaia3 :
-            sender.selectedSegmentIndex == 2 ? CAPAutoEngineJB18 :
-            sender.selectedSegmentIndex == 1 ? CAPAutoEngineTriumviratus : CAPAutoEngineStockfish19;
-        [[NSUserDefaults standardUserDefaults] setInteger:eng forKey:kAutoEngineKey];
-        CAPSyncEngineChoiceUI(self);
-    }
     UIView *maia3Row = objc_getAssociatedObject(self, &kMaia3RatingRowKey);
     if (maia3Row) maia3Row.hidden = (sender.selectedSegmentIndex != 3);
-    ++autoPlayGeneration;
     lastScheduledFEN = nil;
     lastPlayedFEN = nil;
-    CAPScheduleCachedMove();
 }
 %new
 - (void)cap_maia3RatingChanged:(UISlider *)sender {
@@ -7326,65 +6923,15 @@ static void CAPInstallDumpGesture(id panel) {
     UILabel *label = objc_getAssociatedObject(self, &kMaia3RatingLabelKey);
     if (label) label.text = [NSString stringWithFormat:@"Maia Rating: %d", rating];
     engineGeneration.fetch_add(1);
-    ++autoPlayGeneration;
+
     lastScheduledFEN = nil;
     lastPlayedFEN = nil;
     NSLog(@"[Maia3] Rating set to %d", rating);
 }
 %new
-- (void)cap_autoEngineChanged:(UISegmentedControl *)sender {
-    if (sender.selectedSegmentIndex < 0 || sender.selectedSegmentIndex > 3) return;
-    [[NSUserDefaults standardUserDefaults] setInteger:sender.selectedSegmentIndex forKey:kAutoEngineKey];
-    CAPSyncEngineChoiceUI(self);
-    ++autoPlayGeneration;
-    lastScheduledFEN = nil;
-    lastPlayedFEN = nil;
-    CAPScheduleCachedMove();
-}
-%new
-- (void)cap_autoPlayChanged:(UISwitch *)sender {
-    [[NSUserDefaults standardUserDefaults] setBool:sender.on forKey:kAutoPlayKey];
-    ++autoPlayGeneration;
-    lastScheduledFEN = nil;
-    lastPlayedFEN = nil;
-    if (sender.on) {
-        CAPSyncEngineChoiceUI(self);
-        CAPScheduleCachedMove();
-    }
-}
-%new
 - (void)cap_winEveryGameChanged:(UISwitch *)sender {
     [[NSUserDefaults standardUserDefaults] setBool:sender.on forKey:kWinEveryGameKey];
     NSLog(@"[ChessAssistantPro] Win Every Game mode %@", sender.on ? @"ON" : @"OFF");
-}
-%new
-- (void)cap_delayDone:(id)sender {
-    [(UIView *)self endEditing:YES];
-}
-%new
-- (void)cap_delayChanged:(UITextField *)sender {
-    NSString *raw = [sender.text stringByReplacingOccurrencesOfString:@"," withString:@"."];
-    NSScanner *scanner = [NSScanner scannerWithString:raw ?: @""];
-    scanner.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
-    double value = 0;
-    if (![scanner scanDouble:&value] || !scanner.isAtEnd || !isfinite(value)) {
-        sender.text = CAPDelayText(CAPDelay(sender.tag == 1 ? kAutoPlayMinDelayKey :
-                                           kAutoPlayMaxDelayKey, sender.tag == 1 ? 1.0 : 3.0));
-        return;
-    }
-    value = fmin(3.0, fmax(0.000001, value));
-    UITextField *minimum = objc_getAssociatedObject(self, &kMinDelayFieldKey);
-    UITextField *maximum = objc_getAssociatedObject(self, &kMaxDelayFieldKey);
-    double low = sender.tag == 1 ? value : CAPDelay(kAutoPlayMinDelayKey, 1.0);
-    double high = sender.tag == 2 ? value : CAPDelay(kAutoPlayMaxDelayKey, 3.0);
-    if (low > high) {
-        if (sender.tag == 1) high = low;
-        else low = high;
-    }
-    [[NSUserDefaults standardUserDefaults] setDouble:low forKey:kAutoPlayMinDelayKey];
-    [[NSUserDefaults standardUserDefaults] setDouble:high forKey:kAutoPlayMaxDelayKey];
-    minimum.text = CAPDelayText(low);
-    maximum.text = CAPDelayText(high);
 }
 %end
 

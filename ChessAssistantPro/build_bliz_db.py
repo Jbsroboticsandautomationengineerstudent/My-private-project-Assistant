@@ -68,17 +68,12 @@ def process_pgn(pgn_path, match_key, db):
 
             board = game.board()
             for move in game.mainline_moves():
-                is_our_turn = (board.turn == chess.WHITE and is_white) or \
-                              (board.turn == chess.BLACK and is_black)
-
-                if is_our_turn:
-                    key = epd_key(board)
-                    uci = move.uci()
-                    if key not in db:
-                        db[key] = {}
-                    db[key][uci] = db[key].get(uci, 0) + 1
-                    move_count += 1
-
+                key = epd_key(board)
+                uci = move.uci()
+                if key not in db:
+                    db[key] = {}
+                db[key][uci] = db[key].get(uci, 0) + 1
+                move_count += 1
                 board.push(move)
 
     print(f"  [{match_key}] Done: {game_count} games, {move_count} moves", file=sys.stderr)

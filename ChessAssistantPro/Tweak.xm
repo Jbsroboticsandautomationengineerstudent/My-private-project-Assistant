@@ -5658,7 +5658,7 @@ static bool BlizSanityOk(BlizPiece board[64], const char *uci, bool weWhite) {
     return true;
 }
 
-static bool BlizStyleFallback(const char *fen, void (*forwarded)(EngineLine *, int)) {
+static bool BlizStyleFallback(const char *fen, EngineCallback forwarded) {
     BlizLoadStyle();
     if (!blizPieceMoves) return false;
 

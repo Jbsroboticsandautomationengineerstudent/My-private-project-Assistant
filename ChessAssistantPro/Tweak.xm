@@ -6703,8 +6703,7 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (engineGeneration.load() != request) return;
                 if (blizMove.empty()) {
-                    NSLog(@"[Bliz] No move in DB for position, falling back to Stockfish");
-                    originalEngineGo(position.UTF8String, arg1, arg2, arg3, forwarded);
+                    NSLog(@"[Bliz] Position not in database — no move");
                     return;
                 }
                 EngineLine result = {};

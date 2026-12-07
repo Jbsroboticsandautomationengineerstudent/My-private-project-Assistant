@@ -344,6 +344,8 @@ static PredictIMP originalPredict = nullptr;
 
 static id<MLFeatureProvider> CAPModifiedPredict(MLModel *model, SEL selector,
                                                 id<MLFeatureProvider> input, NSError **error) {
+    if ([[NSUserDefaults standardUserDefaults] integerForKey:kGodEngineKey] == 4)
+        return originalPredict(model, selector, input, error);
     if (![input.featureNames containsObject:@"tokens"] ||
         ![input.featureNames containsObject:@"self_elo"] ||
         ![input.featureNames containsObject:@"oppo_elo"])
@@ -1177,6 +1179,10 @@ static int CAPRequestedStockfishElo(void);
 static void CAPMaiaGo(const char *fen, uintptr_t selfElo, uintptr_t oppoElo,
                       MaiaCallback callback) {
     if (!originalMaiaGo) return;
+    if ([[NSUserDefaults standardUserDefaults] integerForKey:kGodEngineKey] == 4) {
+        originalMaiaGo(fen, selfElo, oppoElo, callback);
+        return;
+    }
     size_t length = fen ? strnlen(fen, 256) : 0;
     NSString *position = length > 0 && length < 256 ?
         [[NSString alloc] initWithBytes:fen length:length encoding:NSUTF8StringEncoding] : nil;
@@ -6371,13 +6377,14 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
             CAPRememberMove(move, position, CAPMoveSourceGod);
         }
     } copy];
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    NSInteger godVal = [defaults integerForKey:kGodEngineKey];
     if (length == 0 || length >= 256 || strpbrk(fen, "\r\n")) {
+        if (godVal == 4) return;
         originalEngineGo(fen, arg1, arg2, arg3, forwarded);
         return;
     }
-    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     int requestedElo = CAPRequestedStockfishElo();
-    NSInteger godVal = [defaults integerForKey:kGodEngineKey];
     CAPAutoEngine selectedEngine;
     if (godVal == 4) {
         selectedEngine = CAPAutoEngineBliz;
@@ -6733,7 +6740,8 @@ static void CAPConfigureEloSlider(id panel) {
     slider.maximumValue = (float)(kEloPresetCount - 1);
     int elo = CAPRequestedStockfishElo();
     [slider setValue:(float)CAPEloPresetIndexFor(elo) animated:NO];
-    CAPSyncOriginalEloGlobal(elo);
+    BOOL isBliz = ([[NSUserDefaults standardUserDefaults] integerForKey:kGodEngineKey] == 4);
+    if (!isBliz) CAPSyncOriginalEloGlobal(elo);
     CAPSetEloPanelLabels(panel, elo);
     CAPUpdateStockfishSkillUI(panel, elo);
 }
@@ -6777,6 +6785,21 @@ static void CAPInstallDumpGesture(id panel) {
     objc_setAssociatedObject(panel, &kDumpGestureKey, gesture, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
+static void CAPApplyBlizVisibility(id panel) {
+    BOOL isBliz = ([[NSUserDefaults standardUserDefaults] integerForKey:kGodEngineKey] == 4);
+    UIView *sfSkillRow = objc_getAssociatedObject(panel, &kStockfishSkillRowKey);
+    if (sfSkillRow) sfSkillRow.hidden = isBliz;
+    UIView *wegRow = objc_getAssociatedObject(panel, &kWinEveryGameRowKey);
+    if (wegRow) wegRow.hidden = isBliz;
+    UISlider *eloSlider = CAPFindEloSlider((UIView *)panel);
+    if (eloSlider) {
+        UIView *eloRow = eloSlider.superview;
+        while (eloRow && ![eloRow.superview isKindOfClass:UIStackView.class])
+            eloRow = eloRow.superview;
+        if (eloRow) eloRow.hidden = isBliz;
+    }
+}
+
 %hook CHSettingsPanel
 - (void)build {
     %orig;
@@ -6785,6 +6808,7 @@ static void CAPInstallDumpGesture(id panel) {
     CAPInsertStockfishSkill(self);
     CAPInsertWinEveryGame(self);
     CAPInstallDumpGesture(self);
+    CAPApplyBlizVisibility(self);
 }
 - (void)populate {
     %orig;
@@ -6793,6 +6817,7 @@ static void CAPInstallDumpGesture(id panel) {
     CAPInsertStockfishSkill(self);
     CAPInsertWinEveryGame(self);
     CAPInstallDumpGesture(self);
+    CAPApplyBlizVisibility(self);
 }
 - (void)eloSlide:(UISlider *)sender {
     %orig;
@@ -6807,7 +6832,8 @@ static void CAPInstallDumpGesture(id panel) {
     [sender setValue:(float)index animated:NO];
     int elo = kEloPresets[index];
     [[NSUserDefaults standardUserDefaults] setInteger:elo forKey:kStrengthEloKey];
-    CAPSyncOriginalEloGlobal(elo);
+    BOOL isBliz = ([[NSUserDefaults standardUserDefaults] integerForKey:kGodEngineKey] == 4);
+    if (!isBliz) CAPSyncOriginalEloGlobal(elo);
     CAPSetEloPanelLabels(self, elo);
     CAPUpdateStockfishSkillUI(self, elo);
     engineGeneration.fetch_add(1);
@@ -6849,8 +6875,20 @@ static void CAPInstallDumpGesture(id panel) {
 - (void)cap_godEngineChanged:(UISegmentedControl *)sender {
     [[NSUserDefaults standardUserDefaults] setInteger:sender.selectedSegmentIndex
                                                forKey:kGodEngineKey];
+    BOOL isBliz = (sender.selectedSegmentIndex == 4);
     UIView *maia3Row = objc_getAssociatedObject(self, &kMaia3RatingRowKey);
     if (maia3Row) maia3Row.hidden = (sender.selectedSegmentIndex != 3);
+    UIView *sfSkillRow = objc_getAssociatedObject(self, &kStockfishSkillRowKey);
+    if (sfSkillRow) sfSkillRow.hidden = isBliz;
+    UIView *wegRow = objc_getAssociatedObject(self, &kWinEveryGameRowKey);
+    if (wegRow) wegRow.hidden = isBliz;
+    UISlider *eloSlider = CAPFindEloSlider((UIView *)self);
+    if (eloSlider) {
+        UIView *eloRow = eloSlider.superview;
+        while (eloRow && ![eloRow.superview isKindOfClass:UIStackView.class])
+            eloRow = eloRow.superview;
+        if (eloRow) eloRow.hidden = isBliz;
+    }
     lastScheduledFEN = nil;
     lastPlayedFEN = nil;
 }

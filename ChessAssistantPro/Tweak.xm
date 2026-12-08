@@ -63,6 +63,19 @@ static const int kEloPresetCount = sizeof(kEloPresets) / sizeof(kEloPresets[0]);
 static NSString *capLastOutgoingMove = nil;
 
 static BOOL capSuppressChessDylib = YES;
+static BOOL capOurEngineDrawing = NO;
+
+static NSString *CAPEngineNameForGodVal(NSInteger godVal) {
+    switch (godVal) {
+        case 0: return @"SF19";
+        case 1: return @"Triumviratus";
+        case 2: return @"JB18";
+        case 3: return @"Maia3";
+        case 4: return @"Blitz";
+        case 5: return @"Bullet";
+        default: return [NSString stringWithFormat:@"Unknown(%ld)", (long)godVal];
+    }
+}
 
 static NSString *CAPDumpPath(void) {
     NSArray<NSString *> *paths = NSSearchPathForDirectoriesInDomains(
@@ -82,6 +95,20 @@ static void CAPStderrLog(NSString *format, ...) {
     NSString *ts = [df stringFromDate:[NSDate date]];
     fprintf(stderr, "[%s] [CAP] %s\n", ts.UTF8String, message.UTF8String);
     fflush(stderr);
+}
+
+static void CAPUILog(NSString *format, ...) __attribute__((format(__NSString__, 1, 2)));
+static void CAPUILog(NSString *format, ...) {
+    va_list args;
+    va_start(args, format);
+    NSString *message = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+    NSDateFormatter *df = [[NSDateFormatter alloc] init];
+    [df setDateFormat:@"HH:mm:ss"];
+    NSString *ts = [df stringFromDate:[NSDate date]];
+    fprintf(stderr, "[%s] %s\n", ts.UTF8String, message.UTF8String);
+    fflush(stderr);
+    NSLog(@"%@", message);
 }
 
 static void CAPDiscLog(NSString *format, ...) {
@@ -292,6 +319,42 @@ static void CAPEnforceSF16State(void) {
 
 static int capSF16EnforcerTicks = 0;
 
+// Hook NSUserDefaults so Chess.dylib ALWAYS reads ChessAssist_Enabled=NO
+// when suppression is active. This prevents the internal engine poller from
+// running even if it caches the value or re-reads it on each tick.
+typedef BOOL (*CAPOrigBoolForKey)(NSUserDefaults *, SEL, NSString *);
+static CAPOrigBoolForKey capOrigBoolForKey = NULL;
+static int capSF16BlockCount = 0;
+static BOOL CAPHookedBoolForKey(NSUserDefaults *self, SEL _cmd, NSString *key) {
+    if (capSuppressChessDylib) {
+        if ([key isEqualToString:@"ChessAssist_Enabled"] ||
+            [key isEqualToString:@"ChessAssist_UseMaia"]) {
+            if (capSF16BlockCount < 3) {
+                CAPUILog(@"SF16 blocked: %@ → NO", key);
+                capSF16BlockCount++;
+            }
+            return NO;
+        }
+    }
+    return capOrigBoolForKey(self, _cmd, key);
+}
+
+typedef NSInteger (*CAPOrigIntegerForKey)(NSUserDefaults *, SEL, NSString *);
+static CAPOrigIntegerForKey capOrigIntegerForKey = NULL;
+static NSInteger CAPHookedIntegerForKey(NSUserDefaults *self, SEL _cmd, NSString *key) {
+    if (capSuppressChessDylib && [key isEqualToString:@"ChessAssist_ArrowCount"]) {
+        return 0;
+    }
+    return capOrigIntegerForKey(self, _cmd, key);
+}
+
+static void CAPInstallDefaultsHooks(void) {
+    MSHookMessageEx([NSUserDefaults class], @selector(boolForKey:),
+                    (IMP)CAPHookedBoolForKey, (IMP *)&capOrigBoolForKey);
+    MSHookMessageEx([NSUserDefaults class], @selector(integerForKey:),
+                    (IMP)CAPHookedIntegerForKey, (IMP *)&capOrigIntegerForKey);
+}
+
 static void CAPStartSF16Enforcer(void) {
     capSF16EnforcerTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
         dispatch_get_main_queue());
@@ -308,6 +371,169 @@ static void CAPStartSF16Enforcer(void) {
     });
     dispatch_resume(capSF16EnforcerTimer);
     CAPDiscLog(@"[CAP-SF16] Enforcer started (1s x15 then 5s)");
+}
+
+// === Board view re-hooking ===
+// Chess.dylib hooks layoutSubviews on these board classes to detect position changes.
+// We re-hook AFTER Chess.dylib and bypass its hook when suppression is active.
+// This prevents Chess.dylib from scanning positions entirely.
+static const char *capBoardViewClassNames[] = {
+    "CHBoardView", "CHSoloBoardView", "CHSimpleBoardView",
+    "CHDiagramBoardView", "CHAnalysisBoardView",
+    "_TtC15SwiftChessBoard9BoardView"
+};
+#define CAP_BV_COUNT 6
+
+typedef void (*CAPBVLayoutIMP)(id, SEL);
+static CAPBVLayoutIMP capBVOrigLayout[CAP_BV_COUNT] = {};
+
+static BOOL CAPClassOwnDefinesSelector(Class cls, SEL sel) {
+    unsigned int count = 0;
+    Method *methods = class_copyMethodList(cls, &count);
+    BOOL found = NO;
+    for (unsigned int i = 0; i < count; i++) {
+        if (method_getName(methods[i]) == sel) { found = YES; break; }
+    }
+    if (methods) free(methods);
+    return found;
+}
+
+#define CAP_BV_HOOK(N) \
+static void CAPBVLayout##N(id self, SEL _cmd) { \
+    if (capSuppressChessDylib) { \
+        struct objc_super sup = { self, class_getSuperclass(object_getClass(self)) }; \
+        ((void (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, _cmd); \
+        return; \
+    } \
+    if (capBVOrigLayout[N]) capBVOrigLayout[N](self, _cmd); \
+    else { \
+        struct objc_super sup = { self, class_getSuperclass(object_getClass(self)) }; \
+        ((void (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, _cmd); \
+    } \
+}
+CAP_BV_HOOK(0)
+CAP_BV_HOOK(1)
+CAP_BV_HOOK(2)
+CAP_BV_HOOK(3)
+CAP_BV_HOOK(4)
+CAP_BV_HOOK(5)
+
+static CAPBVLayoutIMP capBVHookFuncs[] = {
+    CAPBVLayout0, CAPBVLayout1, CAPBVLayout2,
+    CAPBVLayout3, CAPBVLayout4, CAPBVLayout5
+};
+
+static void CAPRehookBoardViews(void) {
+    SEL layoutSEL = @selector(layoutSubviews);
+    for (int i = 0; i < CAP_BV_COUNT; i++) {
+        Class cls = objc_getClass(capBoardViewClassNames[i]);
+        if (!cls) continue;
+        if (!CAPClassOwnDefinesSelector(cls, layoutSEL)) {
+            CAPDiscLog(@"[CAP-SF16] %s doesn't own layoutSubviews — skip (safe)", capBoardViewClassNames[i]);
+            continue;
+        }
+        Method m = class_getInstanceMethod(cls, layoutSEL);
+        if (!m) continue;
+        const char *types = method_getTypeEncoding(m);
+        capBVOrigLayout[i] = (CAPBVLayoutIMP)class_replaceMethod(cls, layoutSEL,
+                                                                   (IMP)capBVHookFuncs[i], types);
+        CAPDiscLog(@"[CAP-SF16] Re-hooked layoutSubviews on %s (orig=%p)", capBoardViewClassNames[i], capBVOrigLayout[i]);
+        CAPUILog(@"SF16 board blocked: %s", capBoardViewClassNames[i]);
+    }
+}
+
+// === Neuter all methods on CHAssistBtnHandler & CHPad ===
+// Chess.dylib's internal engine coordination happens through these classes.
+// When suppressed, ALL their methods (except memory management) return 0/nil.
+// This stops the engine poller, suggestion system, and accuracy tracking.
+#define CAP_NEUTER_MAX_METHODS 64
+static IMP capNeuterOrigIMPs[2][CAP_NEUTER_MAX_METHODS] = {};
+static SEL capNeuterOrigSELs[2][CAP_NEUTER_MAX_METHODS] = {};
+static int capNeuterMethodCount[2] = {};
+
+static id CAPNeuteredMethodImpl(id self, SEL _cmd, ...) {
+    return nil;
+}
+
+static BOOL CAPSafeToNeuterReturnType(const char *types) {
+    if (!types || !types[0]) return NO;
+    char ret = types[0];
+    // Safe: void (v), id (@), class (#), SEL (:), bool (B/c), int (i/I/s/S/l/L/q/Q), pointer (^/*)
+    // Unsafe: struct ({), float (f), double (d), union ((, long double (D)
+    return (ret == 'v' || ret == '@' || ret == '#' || ret == ':' ||
+            ret == 'B' || ret == 'c' || ret == 'C' ||
+            ret == 'i' || ret == 'I' || ret == 's' || ret == 'S' ||
+            ret == 'l' || ret == 'L' || ret == 'q' || ret == 'Q' ||
+            ret == '^' || ret == '*');
+}
+
+static void CAPNeuterChessDylibClass(int idx) {
+    Class cls = objc_getClass(capCHClassNames[idx]);
+    if (!cls) return;
+    unsigned int count = 0;
+    Method *methods = class_copyMethodList(cls, &count);
+    int hooked = 0;
+    for (unsigned int i = 0; i < count && hooked < CAP_NEUTER_MAX_METHODS; i++) {
+        SEL sel = method_getName(methods[i]);
+        const char *name = sel_getName(sel);
+        if (strcmp(name, "dealloc") == 0 || strcmp(name, ".cxx_destruct") == 0 ||
+            strcmp(name, "retain") == 0 || strcmp(name, "release") == 0 ||
+            strcmp(name, "autorelease") == 0 || strcmp(name, "retainCount") == 0 ||
+            strcmp(name, "class") == 0 || strcmp(name, "self") == 0 ||
+            strcmp(name, "hash") == 0 || strcmp(name, "isEqual:") == 0 ||
+            strcmp(name, "description") == 0 || strcmp(name, "debugDescription") == 0 ||
+            strcmp(name, "respondsToSelector:") == 0 || strcmp(name, "isKindOfClass:") == 0 ||
+            strcmp(name, "conformsToProtocol:") == 0 || strcmp(name, "zone") == 0 ||
+            strcmp(name, "init") == 0 || strcmp(name, "enableTap") == 0 ||
+            strncmp(name, "_", 1) == 0 || strncmp(name, "cxx_", 4) == 0)
+            continue;
+        const char *types = method_getTypeEncoding(methods[i]);
+        if (!CAPSafeToNeuterReturnType(types)) continue;
+        capNeuterOrigSELs[idx][hooked] = sel;
+        capNeuterOrigIMPs[idx][hooked] = class_replaceMethod(cls, sel,
+            (IMP)CAPNeuteredMethodImpl, types);
+        hooked++;
+    }
+    capNeuterMethodCount[idx] = hooked;
+    if (methods) free(methods);
+    CAPDiscLog(@"[CAP-SF16] Neutered %d methods on %s", hooked, capCHClassNames[idx]);
+}
+
+static void CAPRestoreChessDylibClass(int idx) {
+    Class cls = objc_getClass(capCHClassNames[idx]);
+    if (!cls) return;
+    int restored = 0;
+    for (int i = 0; i < capNeuterMethodCount[idx]; i++) {
+        if (capNeuterOrigIMPs[idx][i] && capNeuterOrigSELs[idx][i]) {
+            Method m = class_getInstanceMethod(cls, capNeuterOrigSELs[idx][i]);
+            if (m) { method_setImplementation(m, capNeuterOrigIMPs[idx][i]); restored++; }
+        }
+    }
+    CAPDiscLog(@"[CAP-SF16] Restored %d/%d methods on %s", restored, capNeuterMethodCount[idx], capCHClassNames[idx]);
+    capNeuterMethodCount[idx] = 0;
+}
+
+static void CAPApplyNeutering(BOOL suppress) {
+    for (int i = 0; i < 2; i++) {
+        if (suppress && capNeuterMethodCount[i] == 0) {
+            CAPNeuterChessDylibClass(i);
+        } else if (!suppress && capNeuterMethodCount[i] > 0) {
+            CAPRestoreChessDylibClass(i);
+        }
+    }
+}
+
+// === Block Chess.dylib's CAShapeLayer setPath: ===
+static BOOL CAPOriginalArrowCaller(void *caller);
+typedef void (*CAPSetPathIMP)(CAShapeLayer *, SEL, CGPathRef);
+static CAPSetPathIMP originalSetPath = nullptr;
+static void CAPSetPath(CAShapeLayer *layer, SEL selector, CGPathRef path) {
+    if (capSuppressChessDylib && !capOurEngineDrawing &&
+        CAPOriginalArrowCaller(__builtin_return_address(0))) {
+        layer.hidden = YES;
+        return;
+    }
+    originalSetPath(layer, selector, path);
 }
 
 static const OrtApi *CAPOrt(void) {
@@ -1348,7 +1574,12 @@ typedef void (*CAPLayoutIMP)(UIView *, SEL);
 static CAPLayoutIMP originalSwiftBoardLayout = nullptr;
 static BOOL capBoardProbeQueued = NO; // UIKit layout runs on the main thread.
 static void CAPSwiftBoardLayout(UIView *board, SEL selector) {
-    originalSwiftBoardLayout(board, selector);
+    if (capSuppressChessDylib) {
+        struct objc_super sup = { board, class_getSuperclass(object_getClass(board)) };
+        ((void (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, selector);
+    } else {
+        originalSwiftBoardLayout(board, selector);
+    }
     CAPInstallTouchObservers();
     if (!board.window || capBoardProbeQueued) return;
     capBoardProbeQueued = YES;
@@ -1391,7 +1622,7 @@ static void CAPMaiaGo(const char *fen, uintptr_t selfElo, uintptr_t oppoElo,
                       MaiaCallback callback) {
     if (!originalMaiaGo) return;
     NSInteger mgv = [[NSUserDefaults standardUserDefaults] integerForKey:kGodEngineKey];
-    CAPDiscLog(@">>> CAPMaiaGo CALLED godVal=%ld", (long)mgv);
+    CAPDiscLog(@">>> CAPMaiaGo CALLED engine=%@ (godVal=%ld)", CAPEngineNameForGodVal(mgv), (long)mgv);
     if (mgv == 4 || mgv == 5) {
         CAPDiscLog(@"[%s] CAPMaiaGo BLOCKED — DB engine active, no Maia",
                    mgv == 4 ? "Blitz" : "Bullet");
@@ -6426,8 +6657,9 @@ static std::string CAPMaia3DecodeIndex(int idx, BOOL blackToMove) {
 static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
                         uintptr_t arg3, EngineCallback callback) {
     NSInteger _dbg_gv = [[NSUserDefaults standardUserDefaults] integerForKey:kGodEngineKey];
-    CAPDiscLog(@">>> CAPEngineGo CALLED godVal=%ld fen=%s",
-               (long)_dbg_gv, fen ? fen : "(null)");
+    CAPUILog(@"engine: %@ evaluating position", CAPEngineNameForGodVal(_dbg_gv));
+    CAPDiscLog(@">>> CAPEngineGo CALLED engine=%@ (godVal=%ld) fen=%s",
+               CAPEngineNameForGodVal(_dbg_gv), (long)_dbg_gv, fen ? fen : "(null)");
     if (!originalEngineGo) {
         CAPDiscLog(@">>> CAPEngineGo: originalEngineGo is NULL, returning");
         return;
@@ -6452,7 +6684,9 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
     NSInteger godVal = [defaults integerForKey:kGodEngineKey];
     if (length == 0 || length >= 256 || strpbrk(fen, "\r\n")) {
         if (godVal == 4 || godVal == 5) return;
+        capOurEngineDrawing = YES;
         originalEngineGo(fen, arg1, arg2, arg3, forwarded);
+        capOurEngineDrawing = NO;
         return;
     }
     int requestedElo = CAPRequestedStockfishElo();
@@ -6479,12 +6713,16 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
     if (!useJB18 && !useMaia3 && !useBlitz && !useBullet &&
         access(useTriumviratus ? kTriumviratusPath : kStockfish19Path, X_OK) != 0 &&
         access(kStockfish19Path, X_OK) != 0) {
+        capOurEngineDrawing = YES;
         originalEngineGo(fen, arg1, arg2, arg3, forwarded);
+        capOurEngineDrawing = NO;
         return;
     }
     if (!position) {
         if (useBlitz || useBullet) return;
+        capOurEngineDrawing = YES;
         originalEngineGo(fen, arg1, arg2, arg3, forwarded);
+        capOurEngineDrawing = NO;
         return;
     }
     if (useBlitz || useBullet) {
@@ -6505,6 +6743,7 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
         CAPDiscLog(@"[%s] EPD hash: [%s]", tag, epd.c_str());
         std::vector<DBCandidate> cands;
         if (!CAPQuerySQLiteDB(stmt, epd.c_str(), cands)) {
+            CAPUILog(@"%s: position not in database — no suggestion", tag);
             CAPDiscLog(@"[%s] Position NOT in database — returning empty, NO fallback", tag);
             return;
         }
@@ -6531,12 +6770,18 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
         CAPDiscLog(@"[%s] Found move [%s] (picked from %d candidates, weight %d/%d = %d%%)",
               tag, chosenMove.c_str(), (int)cands.size(),
               lines[0].value, 100, lines[0].value);
+        CAPUILog(@"suggest: %s %s (from %d candidates)", tag, chosenMove.c_str(), (int)cands.size());
+        CAPDiscLog(@">>> MOVE DELIVERED BY %s: %s", tag, chosenMove.c_str());
+        capOurEngineDrawing = YES;
         forwarded(lines, lineCount);
+        capOurEngineDrawing = NO;
         return;
     }
     if (useMaia3) {
         if (!CAPMaiaSession()) {
+            capOurEngineDrawing = YES;
             originalEngineGo(fen, arg1, arg2, arg3, forwarded);
+            capOurEngineDrawing = NO;
             return;
         }
         int maia3Rating = (int)[[NSUserDefaults standardUserDefaults]
@@ -6550,7 +6795,9 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
             CAPMaia3Result r = CAPMaia3DirectONNX(fen, maia3Rating);
             if (r.count == 0) {
                 dispatch_async(dispatch_get_main_queue(), ^{
+                    capOurEngineDrawing = YES;
                     originalEngineGo(position.UTF8String, arg1, arg2, arg3, forwarded);
+                    capOurEngineDrawing = NO;
                 });
                 return;
             }
@@ -6566,7 +6813,11 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
                   r.count > 0 ? lines[0].move : "-", r.count > 0 ? r.probs[0]*100 : 0,
                   r.count > 1 ? lines[1].move : "-", r.count > 1 ? r.probs[1]*100 : 0,
                   r.count > 2 ? lines[2].move : "-", r.count > 2 ? r.probs[2]*100 : 0);
+            CAPUILog(@"suggest: MAIA3 %s (rating=%d)", r.count > 0 ? lines[0].move : "-", maia3Rating);
+            CAPDiscLog(@">>> MOVE DELIVERED BY MAIA3: %s", r.count > 0 ? lines[0].move : "-");
+            capOurEngineDrawing = YES;
             forwarded(lines, r.count);
+            capOurEngineDrawing = NO;
         });
         return;
     }
@@ -6591,12 +6842,21 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
             if (engineGeneration.load() != request) return;
             if (!found) {
                 NSLog(@"[ChessAssistantPro] External engine unavailable; using embedded Stockfish 16");
+                CAPUILog(@"suggest: SF16-FALLBACK (external engine unavailable)");
+                CAPDiscLog(@">>> MOVE DELIVERED BY SF16-FALLBACK (external engine unavailable)");
+                capOurEngineDrawing = YES;
                 originalEngineGo(position.UTF8String, arg1, arg2, arg3, forwarded);
+                capOurEngineDrawing = NO;
                 return;
             }
             EngineLine result = {};
             strlcpy(result.move, move.c_str(), sizeof(result.move));
+            const char *eName = useJB18 ? "JB18" : useTriumviratus ? "TRIUMVIRATUS" : "SF19";
+            CAPUILog(@"suggest: %s %s", eName, move.c_str());
+            CAPDiscLog(@">>> MOVE DELIVERED BY %s: %s", eName, move.c_str());
+            capOurEngineDrawing = YES;
             forwarded(&result, 1);
+            capOurEngineDrawing = NO;
         });
     });
 }
@@ -6983,14 +7243,16 @@ static void CAPApplyDBEngineVisibility(id panel) {
 }
 %new
 - (void)cap_godEngineChanged:(UISegmentedControl *)sender {
-    CAPDiscLog(@">>> cap_godEngineChanged FIRED: segmentIndex=%ld",
+    CAPDiscLog(@">>> cap_godEngineChanged FIRED: %@ (segmentIndex=%ld)",
+               CAPEngineNameForGodVal(sender.selectedSegmentIndex),
                (long)sender.selectedSegmentIndex);
     [[NSUserDefaults standardUserDefaults] setInteger:sender.selectedSegmentIndex
                                                forKey:kGodEngineKey];
     [[NSUserDefaults standardUserDefaults] synchronize];
     NSInteger verify = [[NSUserDefaults standardUserDefaults] integerForKey:kGodEngineKey];
-    CAPDiscLog(@">>> godVal written=%ld, readback=%ld, key=%@",
-               (long)sender.selectedSegmentIndex, (long)verify, kGodEngineKey);
+    CAPDiscLog(@">>> godVal written=%ld (%@), readback=%ld (%@), key=%@",
+               (long)sender.selectedSegmentIndex, CAPEngineNameForGodVal(sender.selectedSegmentIndex),
+               (long)verify, CAPEngineNameForGodVal(verify), kGodEngineKey);
     BOOL isDBEngine = (sender.selectedSegmentIndex == 4 || sender.selectedSegmentIndex == 5);
     if (sender.selectedSegmentIndex == 4) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -7020,7 +7282,9 @@ static void CAPApplyDBEngineVisibility(id panel) {
     cachedGodMove = cachedGodFEN = nil;
     cachedGodChoice = -1;
     engineGeneration.fetch_add(1);
-    CAPDiscLog(@"[ChessAssistantPro] God engine changed to index %ld%s",
+    CAPUILog(@"Engine changed → %@", CAPEngineNameForGodVal(sender.selectedSegmentIndex));
+    CAPDiscLog(@"[ChessAssistantPro] Engine changed → %@ (godVal=%ld)%s",
+          CAPEngineNameForGodVal(sender.selectedSegmentIndex),
           (long)sender.selectedSegmentIndex,
           isDBEngine ? " (DB engine — Maia/SF/ELO all disabled)" : "");
 }
@@ -7058,6 +7322,8 @@ static void CAPApplyDBEngineVisibility(id panel) {
     [[NSUserDefaults standardUserDefaults] setBool:sender.on forKey:kSF16MaiaToggleKey];
     [[NSUserDefaults standardUserDefaults] synchronize];
     CAPEnforceSF16State();
+    CAPApplyNeutering(!sender.on);
+    CAPUILog(@"SF16+Maia3 engine: %@", sender.on ? @"ON" : @"OFF (suppressed)");
     CAPDiscLog(@"[CAP-SF16] Toggle %@", sender.on ? @"ON — SF16+Maia3 enabled" : @"OFF — SF16+Maia3 disabled");
 }
 %end
@@ -7100,12 +7366,34 @@ static CGColorRef CAPEngineArrowColor(void) {
     return [UIColor colorWithRed:25.0/255.0 green:25.0/255.0 blue:112.0/255.0 alpha:1].CGColor;
 }
 static void CAPSetStrokeColor(CAShapeLayer *layer, SEL selector, CGColorRef color) {
-    originalStrokeColor(layer, selector,
-        CAPOriginalArrowCaller(__builtin_return_address(0)) ? CAPEngineArrowColor() : color);
+    if (CAPOriginalArrowCaller(__builtin_return_address(0))) {
+        if (capOurEngineDrawing) {
+            originalStrokeColor(layer, selector, CAPEngineArrowColor());
+        } else if (capSuppressChessDylib) {
+            originalStrokeColor(layer, selector,
+                [UIColor colorWithWhite:0 alpha:0].CGColor);
+            layer.hidden = YES;
+        } else {
+            originalStrokeColor(layer, selector, CAPEngineArrowColor());
+        }
+        return;
+    }
+    originalStrokeColor(layer, selector, color);
 }
 static void CAPSetFillColor(CAShapeLayer *layer, SEL selector, CGColorRef color) {
-    originalFillColor(layer, selector,
-        CAPOriginalArrowCaller(__builtin_return_address(0)) ? CAPEngineArrowColor() : color);
+    if (CAPOriginalArrowCaller(__builtin_return_address(0))) {
+        if (capOurEngineDrawing) {
+            originalFillColor(layer, selector, CAPEngineArrowColor());
+        } else if (capSuppressChessDylib) {
+            originalFillColor(layer, selector,
+                [UIColor colorWithWhite:0 alpha:0].CGColor);
+            layer.hidden = YES;
+        } else {
+            originalFillColor(layer, selector, CAPEngineArrowColor());
+        }
+        return;
+    }
+    originalFillColor(layer, selector, color);
 }
 
 %ctor {
@@ -7126,9 +7414,10 @@ static void CAPSetFillColor(CAShapeLayer *layer, SEL selector, CGColorRef color)
         void *engine = dlsym(RTLD_DEFAULT, "EngineGo");
         if (engine) MSHookFunction(engine, (void *)CAPEngineGo, (void **)&originalEngineGo);
         else CAPDiscLog(@"WARNING: EngineGo symbol NOT FOUND — hook not installed");
-        CAPDiscLog(@"HOOKS INSTALLED: Maia=%p Engine=%p originalEngineGo=%p godVal=%ld",
+        NSInteger _startGodVal = [[NSUserDefaults standardUserDefaults] integerForKey:kGodEngineKey];
+        CAPDiscLog(@"HOOKS INSTALLED: Maia=%p Engine=%p originalEngineGo=%p engine=%@ (godVal=%ld)",
                    maia, engine, (void *)originalEngineGo,
-                   (long)[[NSUserDefaults standardUserDefaults] integerForKey:kGodEngineKey]);
+                   CAPEngineNameForGodVal(_startGodVal), (long)_startGodVal);
         Class swiftBoard = NSClassFromString(@"_TtC15SwiftChessBoard10ChessBoard");
         if (swiftBoard) {
             Method layout = class_getInstanceMethod(swiftBoard, @selector(layoutSubviews));
@@ -7156,12 +7445,24 @@ static void CAPSetFillColor(CAShapeLayer *layer, SEL selector, CGColorRef color)
         CAPDiscLog(@"diagnostics installed SwiftBoard=%p WebSocket=%p", swiftBoard, webSocketTask);
         CAPDiscLog(@"[ChessAssistantPro] Maia=%p Engine=%p", maia, engine);
 
-        // === Chess.dylib SF16+Maia3 suppression (clean, no global hooks) ===
+        // === Chess.dylib SF16+Maia3 suppression ===
+        CAPInstallDefaultsHooks();
         CAPEnforceSF16State();
         CAPInstallExportedSymbolHooks();
         CAPHookChessDylibClasses();
+        CAPRehookBoardViews();
+        if (capSuppressChessDylib) CAPApplyNeutering(YES);
+        Class shapeForPath = objc_getClass("CAShapeLayer");
+        if (shapeForPath) {
+            MSHookMessageEx(shapeForPath, @selector(setPath:), (IMP)CAPSetPath,
+                            (IMP *)&originalSetPath);
+        }
         CAPStartSF16Enforcer();
-        CAPDiscLog(@"[CAP-SF16] Startup: SF16+Maia3 %@",
+        CAPUILog(@"SF16+Maia3 engine: %@",
+                 capSuppressChessDylib ? @"OFF (suppressed)" : @"ON");
+        CAPUILog(@"Active engine: %@ (godVal=%ld)",
+                 CAPEngineNameForGodVal(_startGodVal), (long)_startGodVal);
+        CAPDiscLog(@"[CAP-SF16] Startup: SF16+Maia3 %@, board re-hooks + neutering installed",
                    capSuppressChessDylib ? @"DISABLED" : @"ENABLED");
     }
 }

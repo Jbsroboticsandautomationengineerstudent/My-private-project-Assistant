@@ -1184,7 +1184,8 @@ static void CAPMaiaGo(const char *fen, uintptr_t selfElo, uintptr_t oppoElo,
     if (!originalMaiaGo) return;
     NSInteger mgv = [[NSUserDefaults standardUserDefaults] integerForKey:kGodEngineKey];
     if (mgv == 4 || mgv == 5) {
-        originalMaiaGo(fen, selfElo, oppoElo, callback);
+        NSLog(@"[%s] CAPMaiaGo blocked — DB engine active, no Maia",
+              mgv == 4 ? "Blitz" : "Bullet");
         return;
     }
     size_t length = fen ? strnlen(fen, 256) : 0;
@@ -5478,6 +5479,11 @@ static NSString *CAPDecompressGzToDocuments(NSString *gzPath, NSString *dbName, 
     fclose(out);
     gzclose(gz);
 
+    if (total == 0) {
+        NSLog(@"[%s] DB FAILED TO LOAD — decompression produced 0 bytes from %@", tag, gzPath);
+        [[NSFileManager defaultManager] removeItemAtPath:destPath error:nil];
+        return nil;
+    }
     NSLog(@"[%s] Decompressed %zu bytes to %@", tag, total, destPath);
     return destPath;
 }
@@ -5489,12 +5495,20 @@ static NSString *CAPFindOrDecompressDB(NSString *dbName, NSString *gzName, const
         [[[NSBundle mainBundle] bundlePath] stringByAppendingPathComponent:dbName]
     ];
     for (NSString *c in sqliteCandidates) {
-        if ([[NSFileManager defaultManager] fileExistsAtPath:c]) return c;
+        if ([[NSFileManager defaultManager] fileExistsAtPath:c]) {
+            NSLog(@"[%s] Found .sqlite at: %@", tag, c);
+            return c;
+        }
+        NSLog(@"[%s] Not at: %@", tag, c);
     }
     NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
     if (paths.count > 0) {
         NSString *docDB = [paths[0] stringByAppendingPathComponent:dbName];
-        if ([[NSFileManager defaultManager] fileExistsAtPath:docDB]) return docDB;
+        if ([[NSFileManager defaultManager] fileExistsAtPath:docDB]) {
+            NSLog(@"[%s] Found decompressed .sqlite in Documents: %@", tag, docDB);
+            return docDB;
+        }
+        NSLog(@"[%s] Not in Documents: %@", tag, docDB);
     }
     NSArray *gzCandidates = @[
         [@"/var/jb/Library/Application Support/ChessAssistantPro/" stringByAppendingString:gzName],
@@ -5502,9 +5516,13 @@ static NSString *CAPFindOrDecompressDB(NSString *dbName, NSString *gzName, const
         [[[NSBundle mainBundle] bundlePath] stringByAppendingPathComponent:gzName]
     ];
     for (NSString *gz in gzCandidates) {
-        if ([[NSFileManager defaultManager] fileExistsAtPath:gz])
+        if ([[NSFileManager defaultManager] fileExistsAtPath:gz]) {
+            NSLog(@"[%s] Found .gz at: %@ — decompressing to Documents...", tag, gz);
             return CAPDecompressGzToDocuments(gz, dbName, tag);
+        }
+        NSLog(@"[%s] No .gz at: %@", tag, gz);
     }
+    NSLog(@"[%s] DB FAILED TO LOAD — no .sqlite or .gz found in any search path", tag);
     return nil;
 }
 
@@ -5513,12 +5531,17 @@ static sqlite3_stmt *blitzStmt = nil;
 
 static void BlitzOpenDB(void) {
     if (blitzSQLite) return;
-    NSString *found = CAPFindOrDecompressDB(@"blitz_db.sqlite", @"blitz_db.sqlite.gz", "Blitz");
-    if (!found) { NSLog(@"[Blitz] blitz_db.sqlite(.gz) not found"); return; }
+    NSLog(@"[BLITZ ENGINE] Searching for blitz_db.sqlite...");
+    NSString *found = CAPFindOrDecompressDB(@"blitz_db.sqlite", @"blitz_db.sqlite.gz", "BLITZ ENGINE");
+    if (!found) {
+        NSLog(@"[BLITZ ENGINE] DB FAILED TO LOAD — blitz_db.sqlite(.gz) not found anywhere");
+        return;
+    }
+    NSLog(@"[BLITZ ENGINE] Found DB at: %@", found);
     int rc = sqlite3_open_v2([found fileSystemRepresentation], &blitzSQLite,
                              SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, NULL);
     if (rc != SQLITE_OK) {
-        NSLog(@"[Blitz] sqlite3_open failed: %s", sqlite3_errmsg(blitzSQLite));
+        NSLog(@"[BLITZ ENGINE] DB FAILED TO LOAD — sqlite3_open failed: %s", sqlite3_errmsg(blitzSQLite));
         blitzSQLite = nil; return;
     }
     sqlite3_exec(blitzSQLite, "PRAGMA mmap_size=268435456;", NULL, NULL, NULL);
@@ -5526,10 +5549,10 @@ static void BlitzOpenDB(void) {
         "SELECT uci, cnt FROM moves WHERE epd = ? ORDER BY cnt DESC", -1,
         &blitzStmt, NULL);
     if (rc != SQLITE_OK) {
-        NSLog(@"[Blitz] prepare failed: %s", sqlite3_errmsg(blitzSQLite));
+        NSLog(@"[BLITZ ENGINE] DB FAILED TO LOAD — prepare failed: %s", sqlite3_errmsg(blitzSQLite));
         sqlite3_close(blitzSQLite); blitzSQLite = nil; return;
     }
-    NSLog(@"[Blitz] Opened %@", found);
+    NSLog(@"[BLITZ ENGINE] DB loaded successfully from %@", found);
 }
 
 static sqlite3 *bulletSQLite = nil;
@@ -5537,12 +5560,17 @@ static sqlite3_stmt *bulletStmt = nil;
 
 static void BulletOpenDB(void) {
     if (bulletSQLite) return;
-    NSString *found = CAPFindOrDecompressDB(@"bullet_db.sqlite", @"bullet_db.sqlite.gz", "Bullet");
-    if (!found) { NSLog(@"[Bullet] bullet_db.sqlite(.gz) not found"); return; }
+    NSLog(@"[BULLET ENGINE] Searching for bullet_db.sqlite...");
+    NSString *found = CAPFindOrDecompressDB(@"bullet_db.sqlite", @"bullet_db.sqlite.gz", "BULLET ENGINE");
+    if (!found) {
+        NSLog(@"[BULLET ENGINE] DB FAILED TO LOAD — bullet_db.sqlite(.gz) not found anywhere");
+        return;
+    }
+    NSLog(@"[BULLET ENGINE] Found DB at: %@", found);
     int rc = sqlite3_open_v2([found fileSystemRepresentation], &bulletSQLite,
                              SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, NULL);
     if (rc != SQLITE_OK) {
-        NSLog(@"[Bullet] sqlite3_open failed: %s", sqlite3_errmsg(bulletSQLite));
+        NSLog(@"[BULLET ENGINE] DB FAILED TO LOAD — sqlite3_open failed: %s", sqlite3_errmsg(bulletSQLite));
         bulletSQLite = nil; return;
     }
     sqlite3_exec(bulletSQLite, "PRAGMA mmap_size=268435456;", NULL, NULL, NULL);
@@ -5550,10 +5578,10 @@ static void BulletOpenDB(void) {
         "SELECT uci, cnt FROM moves WHERE epd = ? ORDER BY cnt DESC", -1,
         &bulletStmt, NULL);
     if (rc != SQLITE_OK) {
-        NSLog(@"[Bullet] prepare failed: %s", sqlite3_errmsg(bulletSQLite));
+        NSLog(@"[BULLET ENGINE] DB FAILED TO LOAD — prepare failed: %s", sqlite3_errmsg(bulletSQLite));
         sqlite3_close(bulletSQLite); bulletSQLite = nil; return;
     }
-    NSLog(@"[Bullet] Opened %@", found);
+    NSLog(@"[BULLET ENGINE] DB loaded successfully from %@", found);
 }
 
 struct DBCandidate { std::string uci; int weight; };
@@ -6245,20 +6273,27 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
         return;
     }
     if (useBlitz || useBullet) {
-        const char *tag = useBlitz ? "Blitz" : "Bullet";
+        const char *tag = useBlitz ? "BLITZ ENGINE" : "BULLET ENGINE";
+        NSLog(@"[%s] Querying FEN [%s]", tag, fen);
         sqlite3_stmt *stmt = useBlitz ? blitzStmt : bulletStmt;
         if (!stmt) {
+            NSLog(@"[%s] DB not open yet, opening now...", tag);
             if (useBlitz) BlitzOpenDB(); else BulletOpenDB();
             stmt = useBlitz ? blitzStmt : bulletStmt;
         }
-        if (!stmt) { NSLog(@"[%s] DB not available", tag); return; }
-
-        std::string epd = JB18FenToEPD(fen);
-        std::vector<DBCandidate> cands;
-        if (!CAPQuerySQLiteDB(stmt, epd.c_str(), cands)) {
-            NSLog(@"[%s] Position not in database — no fallback", tag);
+        if (!stmt) {
+            NSLog(@"[%s] DB FAILED TO LOAD — returning empty, NO fallback", tag);
             return;
         }
+
+        std::string epd = JB18FenToEPD(fen);
+        NSLog(@"[%s] EPD hash: [%s]", tag, epd.c_str());
+        std::vector<DBCandidate> cands;
+        if (!CAPQuerySQLiteDB(stmt, epd.c_str(), cands)) {
+            NSLog(@"[%s] Position NOT in database — returning empty, NO fallback", tag);
+            return;
+        }
+        NSLog(@"[%s] Found %d candidate moves in database", tag, (int)cands.size());
         int total = 0;
         for (auto &c : cands) total += c.weight;
         int pick = arc4random_uniform(total);
@@ -6278,9 +6313,9 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
             strlcpy(lines[1].move, cands[idx2].uci.c_str(), sizeof(lines[1].move));
             lines[1].value = (int)(cands[idx2].weight * 100.0 / total);
         }
-        NSLog(@"[%s] chosen=%s (%d moves, line1: %s %d%%)",
+        NSLog(@"[%s] Found move [%s] (picked from %d candidates, weight %d/%d = %d%%)",
               tag, chosenMove.c_str(), (int)cands.size(),
-              lines[0].move, lines[0].value);
+              lines[0].value, 100, lines[0].value);
         forwarded(lines, lineCount);
         return;
     }
@@ -6727,6 +6762,12 @@ static void CAPApplyDBEngineVisibility(id panel) {
     }
     lastScheduledFEN = nil;
     lastPlayedFEN = nil;
+    cachedGodMove = cachedGodFEN = nil;
+    cachedGodChoice = -1;
+    engineGeneration.fetch_add(1);
+    NSLog(@"[ChessAssistantPro] God engine changed to index %ld%s",
+          (long)sender.selectedSegmentIndex,
+          isDBEngine ? " (DB engine — Maia/SF/ELO all disabled)" : "");
 }
 %new
 - (void)cap_maia3RatingChanged:(UISlider *)sender {

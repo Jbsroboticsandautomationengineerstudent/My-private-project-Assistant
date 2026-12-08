@@ -61,6 +61,8 @@ static const int kEloPresets[] = {
 static const int kEloPresetCount = sizeof(kEloPresets) / sizeof(kEloPresets[0]);
 static NSString *capLastOutgoingMove = nil;
 
+static BOOL capSuppressChessDylib = NO;
+
 static NSString *CAPDumpPath(void) {
     NSArray<NSString *> *paths = NSSearchPathForDirectoriesInDomains(
         NSDocumentDirectory, NSUserDomainMask, YES);
@@ -114,6 +116,37 @@ static void CAPDiscLog(NSString *format, ...) {
         }
         close(fd);
     });
+}
+
+// Chess.dylib engine isolation — hook its internal engine dispatch function
+// which the NSTimer poller calls. This function (at binary offset 0x5bd24)
+// bypasses the exported _EngineGo we hook via MSHookFunction.
+typedef uintptr_t (*ChessDylibInternalFn)(uintptr_t, uintptr_t, uintptr_t, uintptr_t,
+                                           uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+static ChessDylibInternalFn orig_chessEngineDispatch = nullptr;
+
+static uintptr_t CAPChessEngineDispatchHook(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3,
+                                             uintptr_t a4, uintptr_t a5, uintptr_t a6, uintptr_t a7) {
+    if (capSuppressChessDylib) return 0;
+    return orig_chessEngineDispatch(a0, a1, a2, a3, a4, a5, a6, a7);
+}
+
+static void CAPHookChessDylibInternals(void) {
+    uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0; i < count; i++) {
+        const char *name = _dyld_get_image_name(i);
+        if (!name || !strstr(name, "Chess.dylib")) continue;
+        const struct mach_header *header = _dyld_get_image_header(i);
+        if (!header) continue;
+        uintptr_t base = (uintptr_t)header;
+        void *dispatchFn = (void *)(base + 0x5bd24);
+        MSHookFunction(dispatchFn, (void *)CAPChessEngineDispatchHook,
+                       (void **)&orig_chessEngineDispatch);
+        CAPDiscLog(@"[CAP-ISO] Chess.dylib engine dispatch hooked at %p (base=%p)",
+                   dispatchFn, (void *)base);
+        return;
+    }
+    CAPDiscLog(@"[CAP-ISO] Chess.dylib NOT FOUND — internal hook not installed");
 }
 
 static const OrtApi *CAPOrt(void) {
@@ -6764,16 +6797,15 @@ static void CAPApplyDBEngineVisibility(id panel) {
     CAPDiscLog(@">>> godVal written=%ld, readback=%ld, key=%@",
                (long)sender.selectedSegmentIndex, (long)verify, kGodEngineKey);
     BOOL isDBEngine = (sender.selectedSegmentIndex == 4 || sender.selectedSegmentIndex == 5);
+    // Suppress Chess.dylib's independent engine for ALL our engines.
+    // Our CAPEngineGo hook handles results through the callback path,
+    // which is separate from Chess.dylib's internal poller at 0x5bd24.
+    capSuppressChessDylib = YES;
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
-    if (isDBEngine) {
-        [d setBool:NO forKey:@"ChessAssist_Enabled"];
-        [d synchronize];
-        CAPDiscLog(@"[CAP] Chess.dylib engine DISABLED for DB engine mode");
-    } else {
-        [d setBool:YES forKey:@"ChessAssist_Enabled"];
-        [d synchronize];
-        CAPDiscLog(@"[CAP] Chess.dylib engine RE-ENABLED");
-    }
+    [d setBool:NO forKey:@"ChessAssist_Enabled"];
+    [d synchronize];
+    CAPDiscLog(@"[CAP-ISO] Chess.dylib engine SUPPRESSED (godVal=%ld)",
+               (long)sender.selectedSegmentIndex);
     if (sender.selectedSegmentIndex == 4) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             BlitzOpenDB();
@@ -6930,11 +6962,15 @@ static void CAPSetFillColor(CAShapeLayer *layer, SEL selector, CGColorRef color)
         CAPInstallTouchObservers();
         CAPDiscLog(@"diagnostics installed SwiftBoard=%p WebSocket=%p", swiftBoard, webSocketTask);
         CAPDiscLog(@"[ChessAssistantPro] Maia=%p Engine=%p", maia, engine);
+
+        // Hook Chess.dylib's internal engine dispatch (bypasses our EngineGo hook)
+        CAPHookChessDylibInternals();
+
+        // Suppress Chess.dylib's engine for ALL our engine modes at startup
+        capSuppressChessDylib = YES;
+        [[NSUserDefaults standardUserDefaults] setBool:NO forKey:@"ChessAssist_Enabled"];
+        [[NSUserDefaults standardUserDefaults] synchronize];
         NSInteger initGodVal = [[NSUserDefaults standardUserDefaults] integerForKey:kGodEngineKey];
-        if (initGodVal == 4 || initGodVal == 5) {
-            [[NSUserDefaults standardUserDefaults] setBool:NO forKey:@"ChessAssist_Enabled"];
-            [[NSUserDefaults standardUserDefaults] synchronize];
-            CAPDiscLog(@"[CAP] Startup: DB engine godVal=%ld — Chess.dylib engine DISABLED", (long)initGodVal);
-        }
+        CAPDiscLog(@"[CAP-ISO] Startup: godVal=%ld — Chess.dylib engine SUPPRESSED", (long)initGodVal);
     }
 }

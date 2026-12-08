@@ -13,8 +13,8 @@ layout/var/jb/Library/*
 layout/var/jb/Library/Application Support/*
 !layout/var/jb/Library/Application Support/ChessAssistantPro/
 layout/var/jb/Library/Application Support/ChessAssistantPro/*
-!layout/var/jb/Library/Application Support/ChessAssistantPro/bliz_db.json.gz
-!layout/var/jb/Library/Application Support/ChessAssistantPro/bliz_style.json.gz
+!layout/var/jb/Library/Application Support/ChessAssistantPro/blitz_db.sqlite.gz
+!layout/var/jb/Library/Application Support/ChessAssistantPro/bullet_db.sqlite.gz
 packages/
 __pycache__/
 *.pyc

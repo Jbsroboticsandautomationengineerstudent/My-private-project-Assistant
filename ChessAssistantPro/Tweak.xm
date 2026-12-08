@@ -222,14 +222,28 @@ static CAPOrigIdIMP origCH_init[2] = {};
 static CAPOrigVoidIMP origCH_enableTap[2] = {};
 
 static id CAPCHInit0(id self, SEL _cmd) {
-    capCapturedCHInstances[0] = self;
-    if (capSuppressChessDylib) CAPScanInstanceForTimers(self);
-    return origCH_init[0] ? origCH_init[0](self, _cmd) : self;
+    id result;
+    if (origCH_init[0]) {
+        result = origCH_init[0](self, _cmd);
+    } else {
+        struct objc_super sup = { self, class_getSuperclass(object_getClass(self)) };
+        result = ((id (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, _cmd);
+    }
+    capCapturedCHInstances[0] = result;
+    if (capSuppressChessDylib) CAPScanInstanceForTimers(result);
+    return result;
 }
 static id CAPCHInit1(id self, SEL _cmd) {
-    capCapturedCHInstances[1] = self;
-    if (capSuppressChessDylib) CAPScanInstanceForTimers(self);
-    return origCH_init[1] ? origCH_init[1](self, _cmd) : self;
+    id result;
+    if (origCH_init[1]) {
+        result = origCH_init[1](self, _cmd);
+    } else {
+        struct objc_super sup = { self, class_getSuperclass(object_getClass(self)) };
+        result = ((id (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, _cmd);
+    }
+    capCapturedCHInstances[1] = result;
+    if (capSuppressChessDylib) CAPScanInstanceForTimers(result);
+    return result;
 }
 static void CAPCHEnableTap0(id self, SEL _cmd) {
     capCapturedCHInstances[0] = self;
@@ -249,9 +263,15 @@ static void CAPHookChessDylibClasses(void) {
         Class cls = objc_getClass(capCHClassNames[i]);
         if (!cls) { CAPDiscLog(@"[CAP-SF16] Class %s not found", capCHClassNames[i]); continue; }
         Method initM = class_getInstanceMethod(cls, sel_registerName("init"));
-        if (initM) origCH_init[i] = (CAPOrigIdIMP)method_setImplementation(initM, initHooks[i]);
+        if (initM) {
+            const char *types = method_getTypeEncoding(initM);
+            origCH_init[i] = (CAPOrigIdIMP)class_replaceMethod(cls, sel_registerName("init"), initHooks[i], types);
+        }
         Method enableM = class_getInstanceMethod(cls, sel_registerName("enableTap"));
-        if (enableM) origCH_enableTap[i] = (CAPOrigVoidIMP)method_setImplementation(enableM, enableHooks[i]);
+        if (enableM) {
+            const char *types = method_getTypeEncoding(enableM);
+            origCH_enableTap[i] = (CAPOrigVoidIMP)class_replaceMethod(cls, sel_registerName("enableTap"), enableHooks[i], types);
+        }
         CAPDiscLog(@"[CAP-SF16] Hooked %s", capCHClassNames[i]);
     }
 }

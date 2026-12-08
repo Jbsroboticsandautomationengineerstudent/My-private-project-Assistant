@@ -1183,6 +1183,7 @@ static void CAPMaiaGo(const char *fen, uintptr_t selfElo, uintptr_t oppoElo,
                       MaiaCallback callback) {
     if (!originalMaiaGo) return;
     NSInteger mgv = [[NSUserDefaults standardUserDefaults] integerForKey:kGodEngineKey];
+    NSLog(@"[ChessAssistantPro] >>> CAPMaiaGo CALLED godVal=%ld", (long)mgv);
     if (mgv == 4 || mgv == 5) {
         NSLog(@"[%s] CAPMaiaGo blocked — DB engine active, no Maia",
               mgv == 4 ? "Blitz" : "Bullet");
@@ -6216,7 +6217,13 @@ static std::string CAPMaia3DecodeIndex(int idx, BOOL blackToMove) {
 
 static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
                         uintptr_t arg3, EngineCallback callback) {
-    if (!originalEngineGo) return;
+    NSInteger _dbg_gv = [[NSUserDefaults standardUserDefaults] integerForKey:kGodEngineKey];
+    NSLog(@"[ChessAssistantPro] >>> CAPEngineGo CALLED godVal=%ld fen=%s",
+          (long)_dbg_gv, fen ? fen : "(null)");
+    if (!originalEngineGo) {
+        NSLog(@"[ChessAssistantPro] >>> CAPEngineGo: originalEngineGo is NULL, returning");
+        return;
+    }
     uint64_t request = engineGeneration.fetch_add(1) + 1;
     size_t length = fen ? strnlen(fen, 256) : 0;
     NSString *position = length > 0 && length < 256 ?
@@ -6734,8 +6741,14 @@ static void CAPApplyDBEngineVisibility(id panel) {
 }
 %new
 - (void)cap_godEngineChanged:(UISegmentedControl *)sender {
+    NSLog(@"[ChessAssistantPro] >>> cap_godEngineChanged FIRED: segmentIndex=%ld",
+          (long)sender.selectedSegmentIndex);
     [[NSUserDefaults standardUserDefaults] setInteger:sender.selectedSegmentIndex
                                                forKey:kGodEngineKey];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    NSInteger verify = [[NSUserDefaults standardUserDefaults] integerForKey:kGodEngineKey];
+    NSLog(@"[ChessAssistantPro] >>> godVal written=%ld, readback=%ld, key=%@",
+          (long)sender.selectedSegmentIndex, (long)verify, kGodEngineKey);
     BOOL isDBEngine = (sender.selectedSegmentIndex == 4 || sender.selectedSegmentIndex == 5);
     if (sender.selectedSegmentIndex == 4) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -6858,8 +6871,13 @@ static void CAPSetFillColor(CAShapeLayer *layer, SEL selector, CGColorRef color)
                                         (IMP)CAPModifiedPredict, (IMP *)&originalPredict);
         void *maia = dlsym(RTLD_DEFAULT, "MaiaGo");
         if (maia) MSHookFunction(maia, (void *)CAPMaiaGo, (void **)&originalMaiaGo);
+        else NSLog(@"[ChessAssistantPro] WARNING: MaiaGo symbol NOT FOUND — hook not installed");
         void *engine = dlsym(RTLD_DEFAULT, "EngineGo");
         if (engine) MSHookFunction(engine, (void *)CAPEngineGo, (void **)&originalEngineGo);
+        else NSLog(@"[ChessAssistantPro] WARNING: EngineGo symbol NOT FOUND — hook not installed");
+        NSLog(@"[ChessAssistantPro] HOOKS: Maia=%p Engine=%p originalEngineGo=%p godVal=%ld",
+              maia, engine, (void *)originalEngineGo,
+              (long)[[NSUserDefaults standardUserDefaults] integerForKey:kGodEngineKey]);
         Class swiftBoard = NSClassFromString(@"_TtC15SwiftChessBoard10ChessBoard");
         if (swiftBoard) {
             Method layout = class_getInstanceMethod(swiftBoard, @selector(layoutSubviews));

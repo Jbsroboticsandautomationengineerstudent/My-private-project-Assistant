@@ -180,6 +180,82 @@ static void CAPInstallExportedSymbolHooks(void) {
     }
 }
 
+// Chess.dylib ObjC instance capture + timer scanning.
+// Chess.dylib's internal poller runs on an NSTimer stored as an ivar on
+// CHAssistBtnHandler or CHPad. We capture those instances and periodically
+// scan+invalidate any NSTimer ivars to kill the poller.
+// These hooks are TARGETED at Chess.dylib's own classes — no global APIs.
+static __unsafe_unretained id capCapturedCHInstances[2] = {nil, nil};
+static const char *capCHClassNames[2] = {"CHAssistBtnHandler", "CHPad"};
+
+static void CAPScanInstanceForTimers(id instance) {
+    if (!instance) return;
+    Class cls = object_getClass(instance);
+    while (cls) {
+        unsigned int count = 0;
+        Ivar *ivars = class_copyIvarList(cls, &count);
+        for (unsigned int i = 0; i < count; i++) {
+            const char *type = ivar_getTypeEncoding(ivars[i]);
+            if (!type) continue;
+            if (strstr(type, "NSTimer") || strcmp(type, "@") == 0) {
+                id val = object_getIvar(instance, ivars[i]);
+                if (val && [val isKindOfClass:[NSTimer class]]) {
+                    NSTimer *t = (NSTimer *)val;
+                    if ([t isValid]) {
+                        CAPDiscLog(@"[CAP-SF16] Killed timer ivar '%s' on %s",
+                                   ivar_getName(ivars[i]), class_getName(object_getClass(instance)));
+                        [t invalidate];
+                        object_setIvar(instance, ivars[i], nil);
+                    }
+                }
+            }
+        }
+        if (ivars) free(ivars);
+        cls = class_getSuperclass(cls);
+        if (cls == [NSObject class]) break;
+    }
+}
+
+typedef id (*CAPOrigIdIMP)(id, SEL);
+typedef void (*CAPOrigVoidIMP)(id, SEL);
+static CAPOrigIdIMP origCH_init[2] = {};
+static CAPOrigVoidIMP origCH_enableTap[2] = {};
+
+static id CAPCHInit0(id self, SEL _cmd) {
+    capCapturedCHInstances[0] = self;
+    if (capSuppressChessDylib) CAPScanInstanceForTimers(self);
+    return origCH_init[0] ? origCH_init[0](self, _cmd) : self;
+}
+static id CAPCHInit1(id self, SEL _cmd) {
+    capCapturedCHInstances[1] = self;
+    if (capSuppressChessDylib) CAPScanInstanceForTimers(self);
+    return origCH_init[1] ? origCH_init[1](self, _cmd) : self;
+}
+static void CAPCHEnableTap0(id self, SEL _cmd) {
+    capCapturedCHInstances[0] = self;
+    if (capSuppressChessDylib) return;
+    if (origCH_enableTap[0]) origCH_enableTap[0](self, _cmd);
+}
+static void CAPCHEnableTap1(id self, SEL _cmd) {
+    capCapturedCHInstances[1] = self;
+    if (capSuppressChessDylib) return;
+    if (origCH_enableTap[1]) origCH_enableTap[1](self, _cmd);
+}
+
+static void CAPHookChessDylibClasses(void) {
+    IMP initHooks[] = {(IMP)CAPCHInit0, (IMP)CAPCHInit1};
+    IMP enableHooks[] = {(IMP)CAPCHEnableTap0, (IMP)CAPCHEnableTap1};
+    for (int i = 0; i < 2; i++) {
+        Class cls = objc_getClass(capCHClassNames[i]);
+        if (!cls) { CAPDiscLog(@"[CAP-SF16] Class %s not found", capCHClassNames[i]); continue; }
+        Method initM = class_getInstanceMethod(cls, sel_registerName("init"));
+        if (initM) origCH_init[i] = (CAPOrigIdIMP)method_setImplementation(initM, initHooks[i]);
+        Method enableM = class_getInstanceMethod(cls, sel_registerName("enableTap"));
+        if (enableM) origCH_enableTap[i] = (CAPOrigVoidIMP)method_setImplementation(enableM, enableHooks[i]);
+        CAPDiscLog(@"[CAP-SF16] Hooked %s", capCHClassNames[i]);
+    }
+}
+
 static void CAPEnforceSF16State(void) {
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
     BOOL wantEnabled = [d boolForKey:kSF16MaiaToggleKey];
@@ -188,17 +264,30 @@ static void CAPEnforceSF16State(void) {
     [d setBool:wantEnabled forKey:@"ChessAssist_UseMaia"];
     if (!wantEnabled) {
         [d setInteger:0 forKey:@"ChessAssist_ArrowCount"];
+        for (int i = 0; i < 2; i++) {
+            if (capCapturedCHInstances[i]) CAPScanInstanceForTimers(capCapturedCHInstances[i]);
+        }
     }
 }
+
+static int capSF16EnforcerTicks = 0;
 
 static void CAPStartSF16Enforcer(void) {
     capSF16EnforcerTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
         dispatch_get_main_queue());
     dispatch_source_set_timer(capSF16EnforcerTimer,
-        dispatch_time(DISPATCH_TIME_NOW, 2ull * NSEC_PER_SEC), 5ull * NSEC_PER_SEC, NSEC_PER_SEC);
-    dispatch_source_set_event_handler(capSF16EnforcerTimer, ^{ CAPEnforceSF16State(); });
+        dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), NSEC_PER_SEC, 500ull * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(capSF16EnforcerTimer, ^{
+        CAPEnforceSF16State();
+        capSF16EnforcerTicks++;
+        if (capSF16EnforcerTicks == 15) {
+            dispatch_source_set_timer(capSF16EnforcerTimer,
+                dispatch_time(DISPATCH_TIME_NOW, 5ull * NSEC_PER_SEC),
+                5ull * NSEC_PER_SEC, NSEC_PER_SEC);
+        }
+    });
     dispatch_resume(capSF16EnforcerTimer);
-    CAPDiscLog(@"[CAP-SF16] Enforcer started (every 5s)");
+    CAPDiscLog(@"[CAP-SF16] Enforcer started (1s x15 then 5s)");
 }
 
 static const OrtApi *CAPOrt(void) {
@@ -7050,6 +7139,7 @@ static void CAPSetFillColor(CAShapeLayer *layer, SEL selector, CGColorRef color)
         // === Chess.dylib SF16+Maia3 suppression (clean, no global hooks) ===
         CAPEnforceSF16State();
         CAPInstallExportedSymbolHooks();
+        CAPHookChessDylibClasses();
         CAPStartSF16Enforcer();
         CAPDiscLog(@"[CAP-SF16] Startup: SF16+Maia3 %@",
                    capSuppressChessDylib ? @"DISABLED" : @"ENABLED");

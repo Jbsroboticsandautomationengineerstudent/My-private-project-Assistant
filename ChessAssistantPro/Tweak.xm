@@ -118,9 +118,97 @@ static void CAPDiscLog(NSString *format, ...) {
     });
 }
 
-// Chess.dylib engine isolation — hook its internal engine dispatch function
-// which the NSTimer poller calls. This function (at binary offset 0x5bd24)
-// bypasses the exported _EngineGo we hook via MSHookFunction.
+// Chess.dylib engine isolation — multiple layers to suppress its independent SF16 engine.
+// Chess.dylib runs an NSTimer-based poller that evaluates positions with its own Stockfish 16,
+// overwriting our engine's move suggestions on screen.
+
+static uintptr_t chessDylibBase = 0;
+static uintptr_t chessDylibTextEnd = 0;
+static NSTimer *chessDylibPollerTimer = nil;
+
+static BOOL CAPAddrInChessDylib(uintptr_t addr) {
+    return chessDylibBase && addr >= chessDylibBase && addr < chessDylibTextEnd;
+}
+
+// Layer 1: NSTimer swizzle — intercept Chess.dylib's poller timer at creation.
+// ObjC method swizzling modifies data pointers (always works), unlike MSHookFunction
+// which modifies code pages (may fail silently on modern jailbreaks).
+typedef NSTimer *(*CAPOrigScheduledTimerIMP)(id, SEL, NSTimeInterval, id, SEL, id, BOOL);
+static CAPOrigScheduledTimerIMP orig_scheduledTimer = nil;
+
+static NSTimer *CAPScheduledTimerHook(id self, SEL _cmd, NSTimeInterval ti,
+                                       id target, SEL aSelector, id userInfo, BOOL yesRepeats) {
+    NSTimer *timer = orig_scheduledTimer(self, _cmd, ti, target, aSelector, userInfo, yesRepeats);
+    if (yesRepeats && chessDylibBase) {
+        Class cls = object_getClass(target);
+        Method m = cls ? class_getInstanceMethod(cls, aSelector) : NULL;
+        if (m) {
+            uintptr_t imp = (uintptr_t)method_getImplementation(m);
+            if (CAPAddrInChessDylib(imp)) {
+                chessDylibPollerTimer = timer;
+                CAPDiscLog(@"[CAP-ISO] Captured Chess.dylib timer (interval=%.1f sel=%s)",
+                           ti, sel_getName(aSelector));
+                if (capSuppressChessDylib) {
+                    [timer invalidate];
+                    chessDylibPollerTimer = nil;
+                    CAPDiscLog(@"[CAP-ISO] Invalidated Chess.dylib timer on creation");
+                }
+            }
+        }
+    }
+    return timer;
+}
+
+// Also hook block-based timer creation and non-scheduled variant
+typedef NSTimer *(*CAPOrigTimerBlockIMP)(id, SEL, NSTimeInterval, BOOL, id);
+static CAPOrigTimerBlockIMP orig_scheduledTimerBlock = nil;
+
+struct CAPBlockLayout { void *isa; int flags; int reserved; void (*invoke)(void *, ...); };
+
+static NSTimer *CAPScheduledTimerBlockHook(id self, SEL _cmd, NSTimeInterval ti,
+                                            BOOL yesRepeats, id block) {
+    NSTimer *timer = orig_scheduledTimerBlock(self, _cmd, ti, yesRepeats, block);
+    if (yesRepeats && chessDylibBase && block) {
+        struct CAPBlockLayout *bl = (__bridge struct CAPBlockLayout *)block;
+        if (bl->invoke && CAPAddrInChessDylib((uintptr_t)bl->invoke)) {
+            chessDylibPollerTimer = timer;
+            CAPDiscLog(@"[CAP-ISO] Captured Chess.dylib block timer (interval=%.1f)", ti);
+            if (capSuppressChessDylib) {
+                [timer invalidate];
+                chessDylibPollerTimer = nil;
+                CAPDiscLog(@"[CAP-ISO] Invalidated Chess.dylib block timer on creation");
+            }
+        }
+    }
+    return timer;
+}
+
+typedef NSTimer *(*CAPOrigTimerWithIMP)(id, SEL, NSTimeInterval, id, SEL, id, BOOL);
+static CAPOrigTimerWithIMP orig_timerWith = nil;
+
+static NSTimer *CAPTimerWithHook(id self, SEL _cmd, NSTimeInterval ti,
+                                  id target, SEL aSelector, id userInfo, BOOL yesRepeats) {
+    NSTimer *timer = orig_timerWith(self, _cmd, ti, target, aSelector, userInfo, yesRepeats);
+    if (yesRepeats && chessDylibBase) {
+        Class cls = object_getClass(target);
+        Method m = cls ? class_getInstanceMethod(cls, aSelector) : NULL;
+        if (m) {
+            uintptr_t imp = (uintptr_t)method_getImplementation(m);
+            if (CAPAddrInChessDylib(imp)) {
+                chessDylibPollerTimer = timer;
+                CAPDiscLog(@"[CAP-ISO] Captured Chess.dylib timer via timerWith (interval=%.1f)", ti);
+                if (capSuppressChessDylib) {
+                    [timer invalidate];
+                    chessDylibPollerTimer = nil;
+                }
+            }
+        }
+    }
+    return timer;
+}
+
+// Layer 2: offset-based hook on internal engine dispatch at 0x5bd24
+// (backup — may fail if jailbreak doesn't allow code-page writes)
 typedef uintptr_t (*ChessDylibInternalFn)(uintptr_t, uintptr_t, uintptr_t, uintptr_t,
                                            uintptr_t, uintptr_t, uintptr_t, uintptr_t);
 static ChessDylibInternalFn orig_chessEngineDispatch = nullptr;
@@ -131,22 +219,55 @@ static uintptr_t CAPChessEngineDispatchHook(uintptr_t a0, uintptr_t a1, uintptr_
     return orig_chessEngineDispatch(a0, a1, a2, a3, a4, a5, a6, a7);
 }
 
+static void CAPSuppressChessDylibTimer(void) {
+    if (chessDylibPollerTimer) {
+        [chessDylibPollerTimer invalidate];
+        chessDylibPollerTimer = nil;
+        CAPDiscLog(@"[CAP-ISO] Invalidated Chess.dylib poller timer");
+    }
+}
+
 static void CAPHookChessDylibInternals(void) {
     uint32_t count = _dyld_image_count();
     for (uint32_t i = 0; i < count; i++) {
         const char *name = _dyld_get_image_name(i);
-        if (!name || !strstr(name, "Chess.dylib")) continue;
-        const struct mach_header *header = _dyld_get_image_header(i);
+        if (!name) continue;
+        if (!strstr(name, "Chess.dylib") && !strstr(name, "Chess.framework")) continue;
+        const struct mach_header_64 *header =
+            (const struct mach_header_64 *)_dyld_get_image_header(i);
         if (!header) continue;
-        uintptr_t base = (uintptr_t)header;
-        void *dispatchFn = (void *)(base + 0x5bd24);
+        chessDylibBase = (uintptr_t)header;
+        // Parse __TEXT segment to find its size
+        const uint8_t *lc = (const uint8_t *)(header + 1);
+        for (uint32_t j = 0; j < header->ncmds; j++) {
+            const struct load_command *cmd = (const struct load_command *)lc;
+            if (cmd->cmd == LC_SEGMENT_64) {
+                const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+                if (strcmp(seg->segname, "__TEXT") == 0) {
+                    chessDylibTextEnd = chessDylibBase + seg->vmsize;
+                    break;
+                }
+            }
+            lc += cmd->cmdsize;
+        }
+        if (!chessDylibTextEnd) chessDylibTextEnd = chessDylibBase + 0x100000;
+        CAPDiscLog(@"[CAP-ISO] Chess.dylib found: base=%p textEnd=%p (%s)",
+                   (void *)chessDylibBase, (void *)chessDylibTextEnd, name);
+        // Layer 2: offset-based hook (may fail silently on some jailbreaks)
+        void *dispatchFn = (void *)(chessDylibBase + 0x5bd24);
         MSHookFunction(dispatchFn, (void *)CAPChessEngineDispatchHook,
                        (void **)&orig_chessEngineDispatch);
-        CAPDiscLog(@"[CAP-ISO] Chess.dylib engine dispatch hooked at %p (base=%p)",
-                   dispatchFn, (void *)base);
+        CAPDiscLog(@"[CAP-ISO] Offset hook attempted at %p (orig=%p)",
+                   dispatchFn, (void *)orig_chessEngineDispatch);
         return;
     }
-    CAPDiscLog(@"[CAP-ISO] Chess.dylib NOT FOUND — internal hook not installed");
+    // Log all images to diagnose if Chess.dylib has a different name
+    CAPDiscLog(@"[CAP-ISO] Chess.dylib NOT FOUND — dumping image list:");
+    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+        const char *nm = _dyld_get_image_name(i);
+        if (nm && (strstr(nm, "Chess") || strstr(nm, "chess")))
+            CAPDiscLog(@"[CAP-ISO]   image %u: %s", i, nm);
+    }
 }
 
 static const OrtApi *CAPOrt(void) {
@@ -6797,10 +6918,8 @@ static void CAPApplyDBEngineVisibility(id panel) {
     CAPDiscLog(@">>> godVal written=%ld, readback=%ld, key=%@",
                (long)sender.selectedSegmentIndex, (long)verify, kGodEngineKey);
     BOOL isDBEngine = (sender.selectedSegmentIndex == 4 || sender.selectedSegmentIndex == 5);
-    // Suppress Chess.dylib's independent engine for ALL our engines.
-    // Our CAPEngineGo hook handles results through the callback path,
-    // which is separate from Chess.dylib's internal poller at 0x5bd24.
     capSuppressChessDylib = YES;
+    CAPSuppressChessDylibTimer();
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
     [d setBool:NO forKey:@"ChessAssist_Enabled"];
     [d synchronize];
@@ -6966,11 +7085,34 @@ static void CAPSetFillColor(CAShapeLayer *layer, SEL selector, CGColorRef color)
         // Hook Chess.dylib's internal engine dispatch (bypasses our EngineGo hook)
         CAPHookChessDylibInternals();
 
+        // Layer 1: Swizzle NSTimer to intercept Chess.dylib's poller creation.
+        Class timerMeta = object_getClass([NSTimer class]);
+        if (timerMeta) {
+            MSHookMessageEx(timerMeta,
+                @selector(scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:),
+                (IMP)CAPScheduledTimerHook, (IMP *)&orig_scheduledTimer);
+            MSHookMessageEx(timerMeta,
+                @selector(scheduledTimerWithTimeInterval:repeats:block:),
+                (IMP)CAPScheduledTimerBlockHook, (IMP *)&orig_scheduledTimerBlock);
+            MSHookMessageEx(timerMeta,
+                @selector(timerWithTimeInterval:target:selector:userInfo:repeats:),
+                (IMP)CAPTimerWithHook, (IMP *)&orig_timerWith);
+            CAPDiscLog(@"[CAP-ISO] NSTimer hooks installed (3 variants)");
+        }
+
         // Suppress Chess.dylib's engine for ALL our engine modes at startup
         capSuppressChessDylib = YES;
         [[NSUserDefaults standardUserDefaults] setBool:NO forKey:@"ChessAssist_Enabled"];
         [[NSUserDefaults standardUserDefaults] synchronize];
         NSInteger initGodVal = [[NSUserDefaults standardUserDefaults] integerForKey:kGodEngineKey];
         CAPDiscLog(@"[CAP-ISO] Startup: godVal=%ld — Chess.dylib engine SUPPRESSED", (long)initGodVal);
+
+        // Safety net: if Chess.dylib's timer was created before our swizzle,
+        // invalidate it after a short delay once the poller has started.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            CAPSuppressChessDylibTimer();
+            CAPDiscLog(@"[CAP-ISO] Delayed timer cleanup done (timer=%p)", chessDylibPollerTimer);
+        });
     }
 }

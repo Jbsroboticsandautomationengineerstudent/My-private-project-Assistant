@@ -119,23 +119,20 @@ static void CAPDiscLog(NSString *format, ...) {
     });
 }
 
-// Chess.dylib engine isolation — 8-layer suppression.
+// Chess.dylib engine isolation — 6-layer suppression.
 // Chess.dylib (40MB, Frameworks/) embeds Stockfish 16 + Maia3. Its NSTimer poller evaluates
 // positions independently by calling INTERNAL SF functions (NOT through exported EngineGo),
 // then displays arrows/suggestions. The timer is created in Chess.dylib's constructor BEFORE
-// our tweak loads. Previous fix attempts failed because:
-//   - Hooking EngineGo only intercepts external API calls, not the timer's internal path
-//   - NSTimer/CFRunLoopAddTimer hooks are installed too late (timer already in run loop)
-//   - Offset-based hooks used guessed addresses (not from the actual symbol table)
-// Now using 8 independent kill mechanisms — ANY ONE should be sufficient:
+// our tweak loads.
+// Using 6 targeted kill mechanisms — all scoped to Chess.dylib, none hooking global system APIs:
 //   1. Base address detection (dladdr + dyld scan + string scan)
 //   2. NSTimer creation hooks via method_setImplementation (future timers)
-//   3. CFRunLoopAddTimer hook (future timer additions)
+//   3. CFRunLoopAddTimer hook (future timer additions — only blocks Chess.dylib timers)
 //   4. Chess.dylib ObjC class hooks (enableTap blocked, instances captured)
-//   5. Periodic timer killer (scans captured instances)
-//   6. __CFRUNLOOP_IS_CALLING_OUT_TO_A_TIMER_CALLBACK_FUNCTION__ hook (catches EXISTING timer execution)
-//   7. NSUserDefaults boolForKey:/objectForKey:/setBool:forKey: hooks (force ChessAssist_Enabled=NO)
-//   8. Hook ALL exported Chess.dylib symbols (EngineStart, StockfishFenLegal, etc.)
+//   5. Periodic timer killer + ChessAssist_Enabled=NO enforcer (scans captured instances)
+//   6. Hook ALL exported Chess.dylib symbols (EngineStart, StockfishFenLegal, etc.)
+// REMOVED: global NSUserDefaults method swizzles and CF timer callout hook — these
+// intercepted ALL system calls and crashed BoardServices during FBSWorkspaceInitialize.
 
 static uintptr_t chessDylibBase = 0;
 static uintptr_t chessDylibEnd = 0;
@@ -283,92 +280,8 @@ static uintptr_t CAPMaiaAvailableHook(uintptr_t a0, uintptr_t a1, uintptr_t a2, 
     return orig_MaiaAvailable ? orig_MaiaAvailable(a0, a1, a2, a3, a4, a5, a6, a7) : 0;
 }
 
-// Layer 6: Hook timer EXECUTION at the CoreFoundation level.
-// __CFRUNLOOP_IS_CALLING_OUT_TO_A_TIMER_CALLBACK_FUNCTION__ is called by the run loop
-// every time ANY timer fires. This catches Chess.dylib's timer even though it was
-// created before our tweak loaded — the critical gap in all previous fix attempts.
-typedef void (*CFRLTimerCalloutFn)(void (*)(CFRunLoopTimerRef, void *), CFRunLoopTimerRef, void *);
-static CFRLTimerCalloutFn orig_CFRLTimerCallout = NULL;
 
-static void CAPCFRLTimerCalloutHook(void (*func)(CFRunLoopTimerRef, void *),
-                                      CFRunLoopTimerRef timer, void *info) {
-    if (capSuppressChessDylib && chessDylibBase) {
-        // Check 1: Is the callout function itself in Chess.dylib?
-        if (func && CAPAddrInChessDylib((uintptr_t)func)) {
-            CFRunLoopTimerInvalidate(timer);
-            CAPDiscLog(@"[CAP-ISO] KILLED timer: callout func %p in Chess.dylib", (void *)func);
-            return;
-        }
-        // Check 2: Is the info pointer a block whose invoke is in Chess.dylib?
-        if (info && (uintptr_t)info > 0x10000) {
-            struct CAPBlockLayout *bl = (struct CAPBlockLayout *)info;
-            uintptr_t invokeAddr = (uintptr_t)bl->invoke;
-            if (invokeAddr && CAPAddrInChessDylib(invokeAddr)) {
-                CFRunLoopTimerInvalidate(timer);
-                CAPDiscLog(@"[CAP-ISO] KILLED timer: block invoke %p in Chess.dylib", (void *)invokeAddr);
-                return;
-            }
-        }
-        // Check 3: Is info an NSTimer wrapping a Chess.dylib block?
-        if (info && malloc_zone_from_ptr(info)) {
-            @try {
-                id obj = (__bridge id)info;
-                Class cls = object_getClass(obj);
-                if (cls && [obj isKindOfClass:[NSTimer class]]) {
-                    unsigned int ivarCount = 0;
-                    Ivar *ivars = class_copyIvarList(cls, &ivarCount);
-                    for (unsigned int i = 0; i < ivarCount; i++) {
-                        const char *type = ivar_getTypeEncoding(ivars[i]);
-                        if (type && (strcmp(type, "@?") == 0 || strcmp(type, "@") == 0)) {
-                            id val = object_getIvar(obj, ivars[i]);
-                            if (val && CAPIsChessDylibBlock(val)) {
-                                CFRunLoopTimerInvalidate(timer);
-                                CAPDiscLog(@"[CAP-ISO] KILLED timer: NSTimer ivar '%s' has Chess.dylib block",
-                                           ivar_getName(ivars[i]));
-                                if (ivars) free(ivars);
-                                return;
-                            }
-                        }
-                    }
-                    if (ivars) free(ivars);
-                }
-            } @catch (NSException *e) { /* not a valid ObjC object */ }
-        }
-    }
-    orig_CFRLTimerCallout(func, timer, info);
-}
 
-// Layer 7: Hook NSUserDefaults reads to force ChessAssist_Enabled = NO.
-// Chess.dylib reads this key to decide whether to evaluate and display results.
-// By intercepting the read, Chess.dylib ALWAYS sees NO regardless of when
-// or by whom the value was written — even if it was cached at startup.
-typedef BOOL (*NSUDBoolForKeyIMP)(id, SEL, NSString *);
-static NSUDBoolForKeyIMP orig_boolForKey = NULL;
-static BOOL CAPBoolForKeyHook(id self, SEL _cmd, NSString *key) {
-    if (capSuppressChessDylib && key && [key isEqualToString:@"ChessAssist_Enabled"]) {
-        return NO;
-    }
-    return orig_boolForKey(self, _cmd, key);
-}
-
-typedef id (*NSUDObjectForKeyIMP)(id, SEL, NSString *);
-static NSUDObjectForKeyIMP orig_objectForKey = NULL;
-static id CAPObjectForKeyHook(id self, SEL _cmd, NSString *key) {
-    if (capSuppressChessDylib && key && [key isEqualToString:@"ChessAssist_Enabled"]) {
-        return @NO;
-    }
-    return orig_objectForKey(self, _cmd, key);
-}
-
-typedef void (*NSUDSetBoolForKeyIMP)(id, SEL, BOOL, NSString *);
-static NSUDSetBoolForKeyIMP orig_setBoolForKey = NULL;
-static void CAPSetBoolForKeyHook(id self, SEL _cmd, BOOL value, NSString *key) {
-    if (capSuppressChessDylib && value && key && [key isEqualToString:@"ChessAssist_Enabled"]) {
-        CAPDiscLog(@"[CAP-ISO] BLOCKED setBool:YES for ChessAssist_Enabled");
-        return;
-    }
-    orig_setBoolForKey(self, _cmd, value, key);
-}
 
 static void CAPSuppressChessDylibTimer(void) {
     if (chessDylibPollerTimer) {
@@ -420,6 +333,8 @@ static void CAPTimerKillerTick(void) {
         id inst = capCapturedCHInstances[i];
         if (inst) CAPScanInstanceForTimers(inst);
     }
+    // Periodically force ChessAssist_Enabled = NO (replaces removed NSUserDefaults hooks)
+    [[NSUserDefaults standardUserDefaults] setBool:NO forKey:@"ChessAssist_Enabled"];
     if (capTimerKillerTicks > 15 && !chessDylibPollerTimer) {
         if (capTimerKillerSource) {
             dispatch_source_set_timer(capTimerKillerSource,
@@ -657,34 +572,6 @@ static void CAPStartTimerKiller(void) {
     CAPDiscLog(@"[CAP-ISO] Timer killer started (every 2s)");
 }
 
-static void CAPInstallTimerCalloutHook(void) {
-    void *fn = dlsym(RTLD_DEFAULT, "__CFRUNLOOP_IS_CALLING_OUT_TO_A_TIMER_CALLBACK_FUNCTION__");
-    if (fn) {
-        MSHookFunction(fn, (void *)CAPCFRLTimerCalloutHook, (void **)&orig_CFRLTimerCallout);
-        CAPDiscLog(@"[CAP-ISO] Timer callout hook %s (at %p)", orig_CFRLTimerCallout ? "OK" : "FAILED", fn);
-    } else {
-        CAPDiscLog(@"[CAP-ISO] Timer callout symbol NOT FOUND — will rely on defaults hooks");
-    }
-}
-
-static void CAPInstallDefaultsHooks(void) {
-    Class cls = [NSUserDefaults class];
-    Method mBool = class_getInstanceMethod(cls, @selector(boolForKey:));
-    if (mBool) {
-        orig_boolForKey = (NSUDBoolForKeyIMP)method_setImplementation(mBool, (IMP)CAPBoolForKeyHook);
-        CAPDiscLog(@"[CAP-ISO] boolForKey: hook OK");
-    }
-    Method mObj = class_getInstanceMethod(cls, @selector(objectForKey:));
-    if (mObj) {
-        orig_objectForKey = (NSUDObjectForKeyIMP)method_setImplementation(mObj, (IMP)CAPObjectForKeyHook);
-        CAPDiscLog(@"[CAP-ISO] objectForKey: hook OK");
-    }
-    Method mSet = class_getInstanceMethod(cls, @selector(setBool:forKey:));
-    if (mSet) {
-        orig_setBoolForKey = (NSUDSetBoolForKeyIMP)method_setImplementation(mSet, (IMP)CAPSetBoolForKeyHook);
-        CAPDiscLog(@"[CAP-ISO] setBool:forKey: hook OK");
-    }
-}
 
 static void CAPInstallExportedSymbolHooks(void) {
     struct { const char *name; void *hook; void **orig; } hooks[] = {
@@ -7517,14 +7404,8 @@ static void CAPSetFillColor(CAShapeLayer *layer, SEL selector, CGColorRef color)
         CAPDiscLog(@"diagnostics installed SwiftBoard=%p WebSocket=%p", swiftBoard, webSocketTask);
         CAPDiscLog(@"[ChessAssistantPro] Maia=%p Engine=%p", maia, engine);
 
-        // === Chess.dylib engine isolation (8 layers) ===
-        // Chess.dylib (40MB, Frameworks/) runs its own SF16 engine on an NSTimer poller.
-        // Its timer is created in its constructor BEFORE our tweak loads.
-        // Previous attempts failed because:
-        //   - EngineGo hook doesn't intercept the timer (it calls internal SF functions directly)
-        //   - NSTimer/CFRunLoopAddTimer hooks installed too late (timer already in run loop)
-        //   - Offset-based internal hooks used guessed addresses
-        // Now using 8 independent layers — ANY ONE should be sufficient:
+        // === Chess.dylib engine isolation (6 layers) ===
+        // All hooks are targeted at Chess.dylib specifically — no global system API hooks.
 
         // Layer 1: Find Chess.dylib's base address
         CAPFindChessDylibBase(engine ?: maia);
@@ -7541,33 +7422,19 @@ static void CAPSetFillColor(CAShapeLayer *layer, SEL selector, CGColorRef color)
         // Suppress Chess.dylib from the start
         capSuppressChessDylib = YES;
 
-        // Layer 5: Timer killer (periodic scan)
+        // Layer 5: Timer killer + periodic defaults enforcer
         CAPStartTimerKiller();
 
-        // Layer 6: Hook timer EXECUTION via CF callout — catches the EXISTING timer
-        // even though it was created before we loaded
-        CAPInstallTimerCalloutHook();
-
-        // Layer 7: Hook NSUserDefaults reads — Chess.dylib reads ChessAssist_Enabled
-        // to decide whether to evaluate/display. Force it to always return NO.
-        // Also blocks any writes of YES to prevent re-enabling.
-        CAPInstallDefaultsHooks();
-
-        // Layer 8: Hook ALL exported Chess.dylib API functions
+        // Layer 6: Hook ALL exported Chess.dylib API functions
         // EngineStart, StockfishFenLegal, StockfishLegalMoves, MaiaLoad, MaiaAvailable
         CAPInstallExportedSymbolHooks();
 
         // Force ChessAssist_Enabled = NO in persistent storage
-        if (orig_setBoolForKey) {
-            orig_setBoolForKey([NSUserDefaults standardUserDefaults],
-                               @selector(setBool:forKey:), NO, @"ChessAssist_Enabled");
-        } else {
-            [[NSUserDefaults standardUserDefaults] setBool:NO forKey:@"ChessAssist_Enabled"];
-        }
+        [[NSUserDefaults standardUserDefaults] setBool:NO forKey:@"ChessAssist_Enabled"];
         [[NSUserDefaults standardUserDefaults] synchronize];
 
         NSInteger initGodVal = [[NSUserDefaults standardUserDefaults] integerForKey:kGodEngineKey];
-        CAPDiscLog(@"[CAP-ISO] Startup: godVal=%ld — Chess.dylib SUPPRESSED with 8 layers, base=%p end=%p",
+        CAPDiscLog(@"[CAP-ISO] Startup: godVal=%ld — Chess.dylib SUPPRESSED with 6 layers, base=%p end=%p",
                    (long)initGodVal, (void *)chessDylibBase, (void *)chessDylibEnd);
     }
 }

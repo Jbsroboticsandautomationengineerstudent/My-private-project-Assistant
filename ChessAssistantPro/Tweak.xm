@@ -68,12 +68,26 @@ static NSString *CAPDumpPath(void) {
         [paths.firstObject stringByAppendingPathComponent:@"cap_swift_dump.txt"] : nil;
 }
 
+static void CAPStderrLog(NSString *format, ...) __attribute__((format(__NSString__, 1, 2)));
+static void CAPStderrLog(NSString *format, ...) {
+    va_list args;
+    va_start(args, format);
+    NSString *message = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+    NSDateFormatter *df = [[NSDateFormatter alloc] init];
+    [df setDateFormat:@"HH:mm:ss"];
+    NSString *ts = [df stringFromDate:[NSDate date]];
+    fprintf(stderr, "[%s] [CAP] %s\n", ts.UTF8String, message.UTF8String);
+    fflush(stderr);
+}
+
 static void CAPDiscLog(NSString *format, ...) {
     va_list args;
     va_start(args, format);
     NSString *message = [[NSString alloc] initWithFormat:format arguments:args];
     va_end(args);
     NSLog(@"[CAP-DISC] %@", message);
+    CAPStderrLog(@"%@", message);
     NSString *path = CAPDumpPath();
     if (!path) return;
     static dispatch_queue_t writeQueue;
@@ -6750,6 +6764,16 @@ static void CAPApplyDBEngineVisibility(id panel) {
     CAPDiscLog(@">>> godVal written=%ld, readback=%ld, key=%@",
                (long)sender.selectedSegmentIndex, (long)verify, kGodEngineKey);
     BOOL isDBEngine = (sender.selectedSegmentIndex == 4 || sender.selectedSegmentIndex == 5);
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    if (isDBEngine) {
+        [d setBool:NO forKey:@"ChessAssist_Enabled"];
+        [d synchronize];
+        CAPDiscLog(@"[CAP] Chess.dylib engine DISABLED for DB engine mode");
+    } else {
+        [d setBool:YES forKey:@"ChessAssist_Enabled"];
+        [d synchronize];
+        CAPDiscLog(@"[CAP] Chess.dylib engine RE-ENABLED");
+    }
     if (sender.selectedSegmentIndex == 4) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             BlitzOpenDB();
@@ -6778,7 +6802,7 @@ static void CAPApplyDBEngineVisibility(id panel) {
     cachedGodMove = cachedGodFEN = nil;
     cachedGodChoice = -1;
     engineGeneration.fetch_add(1);
-    NSLog(@"[ChessAssistantPro] God engine changed to index %ld%s",
+    CAPDiscLog(@"[ChessAssistantPro] God engine changed to index %ld%s",
           (long)sender.selectedSegmentIndex,
           isDBEngine ? " (DB engine — Maia/SF/ELO all disabled)" : "");
 }
@@ -6861,6 +6885,8 @@ static void CAPSetFillColor(CAShapeLayer *layer, SEL selector, CGColorRef color)
 
 %ctor {
     @autoreleasepool {
+        fprintf(stderr, "[CAP] ChessAssistantPro dylib loaded\n");
+        fflush(stderr);
         HEMutex = new std::recursive_mutex();
         HEStats = new HEMath::Tracker();
         HEPdfStats = new HEPdfDiagnostics();
@@ -6903,6 +6929,12 @@ static void CAPSetFillColor(CAShapeLayer *layer, SEL selector, CGColorRef color)
         }
         CAPInstallTouchObservers();
         CAPDiscLog(@"diagnostics installed SwiftBoard=%p WebSocket=%p", swiftBoard, webSocketTask);
-        NSLog(@"[ChessAssistantPro] Maia=%p Engine=%p", maia, engine);
+        CAPDiscLog(@"[ChessAssistantPro] Maia=%p Engine=%p", maia, engine);
+        NSInteger initGodVal = [[NSUserDefaults standardUserDefaults] integerForKey:kGodEngineKey];
+        if (initGodVal == 4 || initGodVal == 5) {
+            [[NSUserDefaults standardUserDefaults] setBool:NO forKey:@"ChessAssist_Enabled"];
+            [[NSUserDefaults standardUserDefaults] synchronize];
+            CAPDiscLog(@"[CAP] Startup: DB engine godVal=%ld — Chess.dylib engine DISABLED", (long)initGodVal);
+        }
     }
 }

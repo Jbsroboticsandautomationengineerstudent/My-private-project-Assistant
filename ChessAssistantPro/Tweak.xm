@@ -536,6 +536,131 @@ static void CAPSetPath(CAShapeLayer *layer, SEL selector, CGPathRef path) {
     originalSetPath(layer, selector, path);
 }
 
+// === Hook setEncodedMoves: on CHLiveGame ===
+// Chess.dylib hooks this to get move data. When suppressed, we bypass Chess.dylib's
+// hook so it never sees new moves. This cuts the engine's data pipeline.
+typedef void (*CAPSetEncodedMovesIMP)(id, SEL, id);
+static CAPSetEncodedMovesIMP capOrigSetEncodedMoves = NULL;
+static void CAPHookedSetEncodedMoves(id self, SEL _cmd, id moves) {
+    if (capSuppressChessDylib) {
+        // Bypass Chess.dylib's hook — call super's implementation directly.
+        // This sets the data on the object but does NOT trigger Chess.dylib's engine.
+        struct objc_super sup = { self, class_getSuperclass(object_getClass(self)) };
+        ((void (*)(struct objc_super *, SEL, id))objc_msgSendSuper)(&sup, _cmd, moves);
+        return;
+    }
+    if (capOrigSetEncodedMoves) capOrigSetEncodedMoves(self, _cmd, moves);
+}
+
+// Also hook encodedMoves getter — Chess.dylib's poller may read it directly.
+typedef id (*CAPGetEncodedMovesIMP)(id, SEL);
+static CAPGetEncodedMovesIMP capOrigGetEncodedMoves = NULL;
+static id CAPHookedGetEncodedMoves(id self, SEL _cmd) {
+    if (capSuppressChessDylib) {
+        // Check caller — only block reads from Chess.dylib
+        Dl_info info = {};
+        void *caller = __builtin_return_address(0);
+        if (caller && dladdr(caller, &info) && info.dli_fname &&
+            (strstr(info.dli_fname, "/Chess.dylib") || strstr(info.dli_fname, "/Chess.app/"))) {
+            return nil;
+        }
+    }
+    return capOrigGetEncodedMoves ? capOrigGetEncodedMoves(self, _cmd) : nil;
+}
+
+// Hook FEN getter if it exists on game classes
+typedef id (*CAPGetFENIMP)(id, SEL);
+static CAPGetFENIMP capOrigGetFEN = NULL;
+static id CAPHookedGetFEN(id self, SEL _cmd) {
+    if (capSuppressChessDylib) {
+        Dl_info info = {};
+        void *caller = __builtin_return_address(0);
+        if (caller && dladdr(caller, &info) && info.dli_fname &&
+            (strstr(info.dli_fname, "/Chess.dylib") || strstr(info.dli_fname, "/Chess.app/"))) {
+            return nil;
+        }
+    }
+    return capOrigGetFEN ? capOrigGetFEN(self, _cmd) : nil;
+}
+
+static void CAPHookCHLiveGame(void) {
+    Class cls = objc_getClass("CHLiveGame");
+    if (!cls) { CAPDiscLog(@"[CAP-SF16] CHLiveGame class not found"); return; }
+
+    // Hook setEncodedMoves:
+    SEL sel = @selector(setEncodedMoves:);
+    if (CAPClassOwnDefinesSelector(cls, sel)) {
+        Method m = class_getInstanceMethod(cls, sel);
+        if (m) {
+            const char *types = method_getTypeEncoding(m);
+            capOrigSetEncodedMoves = (CAPSetEncodedMovesIMP)class_replaceMethod(cls, sel,
+                                                                                (IMP)CAPHookedSetEncodedMoves, types);
+            CAPDiscLog(@"[CAP-SF16] Re-hooked setEncodedMoves: on CHLiveGame (orig=%p)", capOrigSetEncodedMoves);
+        }
+    } else {
+        CAPDiscLog(@"[CAP-SF16] CHLiveGame doesn't own setEncodedMoves: — skip");
+    }
+
+    // Hook encodedMoves getter
+    SEL getSel = @selector(encodedMoves);
+    if (CAPClassOwnDefinesSelector(cls, getSel)) {
+        Method m = class_getInstanceMethod(cls, getSel);
+        if (m) {
+            const char *types = method_getTypeEncoding(m);
+            capOrigGetEncodedMoves = (CAPGetEncodedMovesIMP)class_replaceMethod(cls, getSel,
+                                                                                (IMP)CAPHookedGetEncodedMoves, types);
+            CAPDiscLog(@"[CAP-SF16] Hooked encodedMoves getter on CHLiveGame");
+        }
+    }
+
+    // Try to hook FEN-related methods on CHRCNGame
+    Class rcnCls = objc_getClass("CHRCNGame");
+    if (rcnCls) {
+        static const char *fenSelNames[] = {"fen", "currentFEN", "boardFEN", "positionFEN",
+                                            "encodedMoves", "currentPosition"};
+        for (int i = 0; i < 6; i++) {
+            SEL fSel = sel_registerName(fenSelNames[i]);
+            if (CAPClassOwnDefinesSelector(rcnCls, fSel)) {
+                Method m = class_getInstanceMethod(rcnCls, fSel);
+                if (m && !capOrigGetFEN) {
+                    const char *types = method_getTypeEncoding(m);
+                    // Only hook methods that return objects (type starts with @)
+                    if (types && types[0] == '@') {
+                        capOrigGetFEN = (CAPGetFENIMP)class_replaceMethod(rcnCls, fSel,
+                                                                          (IMP)CAPHookedGetFEN, types);
+                        CAPDiscLog(@"[CAP-SF16] Hooked %s on CHRCNGame", fenSelNames[i]);
+                    }
+                }
+            }
+        }
+    }
+    CAPUILog(@"SF16 data blocked: CHLiveGame + CHRCNGame");
+}
+
+// === Runtime method dump for Chess.dylib game classes ===
+// Logs all methods on key classes so we can find more hook targets.
+static void CAPDumpClassMethods(const char *className) {
+    Class cls = objc_getClass(className);
+    if (!cls) { CAPDiscLog(@"[CAP-DUMP] %s: not found", className); return; }
+    unsigned int count = 0;
+    Method *methods = class_copyMethodList(cls, &count);
+    CAPDiscLog(@"[CAP-DUMP] %s: %u methods", className, count);
+    for (unsigned int i = 0; i < count; i++) {
+        SEL sel = method_getName(methods[i]);
+        const char *types = method_getTypeEncoding(methods[i]);
+        CAPDiscLog(@"[CAP-DUMP]   %s [%s]", sel_getName(sel), types ?: "?");
+    }
+    if (methods) free(methods);
+}
+
+static void CAPDumpGameClasses(void) {
+    CAPDumpClassMethods("CHLiveGame");
+    CAPDumpClassMethods("CHRCNGame");
+    CAPDumpClassMethods("CHAssistBtnHandler");
+    CAPDumpClassMethods("CHPad");
+    CAPDumpClassMethods("CHLegacyRCNGameViewController");
+}
+
 static const OrtApi *CAPOrt(void) {
     static const OrtApi *api = OrtGetApiBase()->GetApi(ORT_API_VERSION);
     return api;
@@ -7451,6 +7576,7 @@ static void CAPSetFillColor(CAShapeLayer *layer, SEL selector, CGColorRef color)
         CAPInstallExportedSymbolHooks();
         CAPHookChessDylibClasses();
         CAPRehookBoardViews();
+        CAPHookCHLiveGame();
         if (capSuppressChessDylib) CAPApplyNeutering(YES);
         Class shapeForPath = objc_getClass("CAShapeLayer");
         if (shapeForPath) {
@@ -7458,11 +7584,12 @@ static void CAPSetFillColor(CAShapeLayer *layer, SEL selector, CGColorRef color)
                             (IMP *)&originalSetPath);
         }
         CAPStartSF16Enforcer();
+        CAPDumpGameClasses();
         CAPUILog(@"SF16+Maia3 engine: %@",
                  capSuppressChessDylib ? @"OFF (suppressed)" : @"ON");
         CAPUILog(@"Active engine: %@ (godVal=%ld)",
                  CAPEngineNameForGodVal(_startGodVal), (long)_startGodVal);
-        CAPDiscLog(@"[CAP-SF16] Startup: SF16+Maia3 %@, board re-hooks + neutering installed",
+        CAPDiscLog(@"[CAP-SF16] Startup: SF16+Maia3 %@, setEncodedMoves + board re-hooks + neutering",
                    capSuppressChessDylib ? @"DISABLED" : @"ENABLED");
     }
 }

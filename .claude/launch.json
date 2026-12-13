@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "human-moves-viewer",
+      "runtimeExecutable": "npx",
+      "runtimeArgs": ["serve", "../Chess-study-training", "-l", "8765", "--no-clipboard"],
+      "port": 8765
+    }
+  ]
+}

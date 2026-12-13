@@ -1,0 +1,7 @@
+jb18_memory.json
+jb18_memory.json.tmp
+__pycache__/
+*.pyc
+jb18_gap_report.json
+jb18_error.log
+jb18_session.log

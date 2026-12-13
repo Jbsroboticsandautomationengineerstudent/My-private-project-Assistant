@@ -1,0 +1,398 @@
+{
+  "target_elo": 1987,
+  "seed": 1,
+  "scorecard": {
+    "strength": [
+      {
+        "opp": "random",
+        "n": 8,
+        "score": 1.0,
+        "time_losses": 0
+      },
+      {
+        "opp": "greedy",
+        "n": 8,
+        "score": 1.0,
+        "time_losses": 0
+      },
+      {
+        "opp": "JB18@1200",
+        "n": 8,
+        "score": 0.875,
+        "time_losses": 0
+      },
+      {
+        "opp": "JB18@2400",
+        "n": 8,
+        "score": 0.4375,
+        "time_losses": 0
+      },
+      {
+        "opp": "ref@1320",
+        "n": 8,
+        "score": 0.0,
+        "time_losses": 0
+      }
+    ],
+    "error_profile": {
+      "opening": {
+        "n": 432,
+        "acpl": 92.75231481481481,
+        "err150_per100": 17.59259259259259
+      },
+      "middlegame": {
+        "n": 560,
+        "acpl": 130.15892857142856,
+        "err150_per100": 21.607142857142858
+      },
+      "endgame": {
+        "n": 563,
+        "acpl": 96.40319715808171,
+        "err150_per100": 14.742451154529308
+      },
+      "all": {
+        "n": 1555,
+        "acpl": 107.54533762057878,
+        "err150_per100": 18.006430868167204
+      }
+    },
+    "clock": {
+      "corr_logT_complexity": 0.3712896504715859,
+      "n": 1555,
+      "recapture_hist": [
+        0,
+        54,
+        38,
+        2,
+        0,
+        0
+      ],
+      "bins": [
+        0,
+        0.25,
+        0.5,
+        1,
+        2,
+        5,
+        1000000000.0
+      ]
+    },
+    "variety": {
+      "acc_sd": 9.085373292460256,
+      "contrib_sd": {
+        "ctrl": 0.009961389714267509,
+        "thrift": 0.009357712102135199,
+        "psych": 0.011297901933298266,
+        "skate": 0.006553190551541063,
+        "hack": 0.009174147295719585,
+        "faith": 0.0033184093379625833,
+        "pioneer": 0.0011618860883763626,
+        "conform": 0.02711743829501093
+      },
+      "quiet_rate_mean": 0.5884983602497723,
+      "quiet_rate_sd": 0.17044459927556913,
+      "distinct_openings": 40,
+      "games": 40
+    },
+    "explainability": {
+      "checked": 1535,
+      "pass": 1535,
+      "rate": 1.0
+    },
+    "human": {
+      "n": 151,
+      "agree_jb": 0.2913907284768212,
+      "agree_q": 0.23178807947019867,
+      "profile": {
+        "opening": {
+          "n": 58,
+          "acpl": 123.72413793103448,
+          "err150_per100": 25.862068965517242
+        },
+        "middlegame": {
+          "n": 81,
+          "acpl": 159.50617283950618,
+          "err150_per100": 24.691358024691358
+        },
+        "endgame": {
+          "n": 12,
+          "acpl": 195.41666666666666,
+          "err150_per100": 41.666666666666664
+        },
+        "all": {
+          "n": 151,
+          "acpl": 148.6158940397351,
+          "err150_per100": 26.490066225165563
+        }
+      }
+    }
+  },
+  "gap_report": {
+    "losses": 13,
+    "votes": {
+      "ctrl": 4,
+      "thrift": 3,
+      "psych": 8,
+      "skate": 6,
+      "hack": 5,
+      "faith": 5,
+      "pioneer": 0,
+      "conform": 9
+    },
+    "by_phase": {
+      "opening": {
+        "ctrl": 0,
+        "thrift": 1,
+        "psych": 1,
+        "skate": 0,
+        "hack": 0,
+        "faith": 0,
+        "pioneer": 0,
+        "conform": 1
+      },
+      "middlegame": {
+        "ctrl": 3,
+        "thrift": 2,
+        "psych": 5,
+        "skate": 5,
+        "hack": 3,
+        "faith": 3,
+        "pioneer": 0,
+        "conform": 6
+      },
+      "endgame": {
+        "ctrl": 1,
+        "thrift": 0,
+        "psych": 2,
+        "skate": 1,
+        "hack": 2,
+        "faith": 2,
+        "pioneer": 0,
+        "conform": 2
+      }
+    },
+    "by_structure": {
+      "semi-open": {
+        "psych": 4,
+        "skate": 3,
+        "hack": 3,
+        "faith": 3,
+        "conform": 2,
+        "ctrl": 3,
+        "thrift": 2
+      },
+      "closed": {
+        "thrift": 1,
+        "psych": 1,
+        "conform": 3,
+        "ctrl": 1,
+        "hack": 1,
+        "skate": 1
+      },
+      "open": {
+        "skate": 2,
+        "conform": 4,
+        "psych": 3,
+        "hack": 1,
+        "faith": 2
+      }
+    },
+    "most_frequent_gap_term": "conform",
+    "items": [
+      {
+        "game": "JB18@1987 vs JB18@1200",
+        "ply": 62,
+        "fen": "2r5/5k2/1pn3r1/p6Q/PqnPP2P/8/4KP2/R4R2 w - - 3 32",
+        "move": "d4d5",
+        "drop_cp": 1000.0,
+        "phase": "middlegame",
+        "structure": "semi-open",
+        "voted": [
+          "psych",
+          "skate",
+          "hack",
+          "faith",
+          "conform"
+        ],
+        "rationale": "JB18 d5 | humble +0.74 quiet move with hidden depth | psych +0.69 three of 5 natural replies go wrong, off-book structure | hack +0.90 | mood F.37 C.29 S.34 | focus -0.1 | blink no"
+      },
+      {
+        "game": "JB18@1987 vs JB18@2400",
+        "ply": 60,
+        "fen": "r5kr/2q3p1/8/p3p3/P1P1P3/RPK5/7p/8 w - - 0 31",
+        "move": "c3d2",
+        "drop_cp": 1000.0,
+        "phase": "endgame",
+        "structure": "semi-open",
+        "voted": [
+          "ctrl",
+          "psych",
+          "hack",
+          "faith",
+          "conform"
+        ],
+        "rationale": "JB18 Kd2 | humble +0.39 quiet move with hidden depth | hack +0.68 light-square holes near g8 | skate -0.50 | mood F.31 C.35 S.33 | focus -0.4 | blink no"
+      },
+      {
+        "game": "JB18@2400 vs JB18@1987",
+        "ply": 9,
+        "fen": "r2qkbnr/ppp1pppp/2n5/5b1Q/2B1p3/1PN5/P1PP1PPP/R1B1K1NR b KQkq - 3 5",
+        "move": "f5g4",
+        "drop_cp": 1000.0,
+        "phase": "opening",
+        "structure": "closed",
+        "voted": [
+          "thrift",
+          "psych",
+          "conform"
+        ],
+        "rationale": "JB18 Bg4 | psych +0.94 four of 5 natural replies go wrong | skate +0.68 multi-purpose move | ctrl -0.75 | mood F.20 C.43 S.37 | focus +0.6 | blink no"
+      },
+      {
+        "game": "JB18@2400 vs JB18@1987",
+        "ply": 79,
+        "fen": "7Q/4kr2/4p3/3p4/p1bP4/r1p2p2/P4R1R/4K3 b - - 0 40",
+        "move": "f7f6",
+        "drop_cp": 1000.0,
+        "phase": "middlegame",
+        "structure": "open",
+        "voted": [
+          "skate",
+          "conform"
+        ],
+        "rationale": "JB18 Rf6 | humble +0.72 quiet move with hidden depth | psych +0.50 none of 5 natural replies go wrong, off-book structure | hack +0.85 | mood F.43 C.38 S.19 | focus +0.4 | blink no"
+      },
+      {
+        "game": "JB18@1987 vs JB18@2400",
+        "ply": 46,
+        "fen": "4k2r/2Q2ppp/5q2/3p4/2p1b2P/4KNP1/5P2/7R w k - 0 24",
+        "move": "c7f4",
+        "drop_cp": 1000.0,
+        "phase": "middlegame",
+        "structure": "open",
+        "voted": [
+          "psych",
+          "conform"
+        ],
+        "rationale": "JB18 Qf4 | humble +0.66 quiet move with hidden depth | psych +0.76 four of 5 natural replies go wrong, off-book structure | skate -0.53 | mood F.31 C.31 S.38 | focus -0.2 | blink no"
+      },
+      {
+        "game": "JB18@1987 vs ref@1320",
+        "ply": 168,
+        "fen": "8/8/8/3K1p2/8/6k1/7p/4n3 w - - 2 85",
+        "move": "d5e5",
+        "drop_cp": 426.0,
+        "phase": "endgame",
+        "structure": "open",
+        "voted": [
+          "psych",
+          "skate",
+          "hack",
+          "faith",
+          "conform"
+        ],
+        "rationale": "JB18 Ke5 | humble +0.73 quiet move with hidden depth | hack +0.88 dark-square holes near g3 | skate +0.23 | mood F.34 C.29 S.37 | focus +0.1 | blink no"
+      },
+      {
+        "game": "ref@1320 vs JB18@1987",
+        "ply": 67,
+        "fen": "3Q2n1/5R2/6pk/1Np3pr/p1B1r3/4B1P1/PbP3K1/8 b - - 0 34",
+        "move": "b2f6",
+        "drop_cp": 1000.0,
+        "phase": "middlegame",
+        "structure": "open",
+        "voted": [
+          "psych",
+          "faith",
+          "conform"
+        ],
+        "rationale": "JB18 Bf6 | humble +0.71 quiet move with hidden depth | psych +0.83 one of 5 natural replies go wrong, off-book structure | ctrl -0.50 | mood F.23 C.36 S.41 | focus +0.4 | blink no"
+      },
+      {
+        "game": "JB18@1987 vs ref@1320",
+        "ply": 52,
+        "fen": "r7/Pp2k1p1/3bp3/1qn2p1p/3B4/3P3P/3P1P1P/3QK3 w - - 2 27",
+        "move": "d1h5",
+        "drop_cp": 1000.0,
+        "phase": "middlegame",
+        "structure": "semi-open",
+        "voted": [
+          "ctrl",
+          "thrift",
+          "psych",
+          "skate",
+          "hack",
+          "faith"
+        ],
+        "rationale": "JB18 Qxh5 | skate +0.87 pieces flow toward the center | hack +0.67 dark-square holes near e7 | psych +0.39 | mood F.39 C.31 S.30 | focus -0.0 | blink no"
+      },
+      {
+        "game": "ref@1320 vs JB18@1987",
+        "ply": 61,
+        "fen": "8/P1kb4/7B/3N1p2/1P1p4/6P1/2P1BPP1/R3K3 b Q - 2 31",
+        "move": "c7c6",
+        "drop_cp": 1000.0,
+        "phase": "endgame",
+        "structure": "semi-open",
+        "voted": [],
+        "rationale": "JB18 Kc6 | humble +0.36 quiet move with hidden depth | skate +0.58 multi-purpose move | hack +0.31 | mood F.29 C.39 S.32 | focus +0.3 | blink no"
+      },
+      {
+        "game": "JB18@1987 vs ref@1320",
+        "ply": 6,
+        "fen": "rn1qkbnr/ppp2ppp/8/3pp3/5P2/7P/PPPPP2P/RNBQKB1R w KQkq - 0 4",
+        "move": "f4e5",
+        "drop_cp": 1000.0,
+        "phase": "opening",
+        "structure": "closed",
+        "voted": [],
+        "rationale": "JB18 fxe5 | humble -0.49 symmetry/repetition cliche | skate +0.71 pieces flow toward the center | thrift -0.45 | mood F.44 C.25 S.30 | focus +0.2 | blink no"
+      },
+      {
+        "game": "ref@1320 vs JB18@1987",
+        "ply": 51,
+        "fen": "8/pQ1k3r/1p2p3/q2p2Bp/1np4P/2P5/PP3PP1/R2QR1K1 b - - 1 26",
+        "move": "d7e8",
+        "drop_cp": 545.0,
+        "phase": "middlegame",
+        "structure": "closed",
+        "voted": [
+          "ctrl",
+          "hack",
+          "conform"
+        ],
+        "rationale": "JB18 Ke8 | ctrl -0.90 exchange balance | humble -0.17 symmetry/repetition cliche | thrift +0.29 | mood F.45 C.23 S.32 | focus +0.1 | blink no"
+      },
+      {
+        "game": "JB18@1987 vs ref@1320",
+        "ply": 62,
+        "fen": "2r1k2r/1p1b1pp1/1P1b4/3p3P/4qP2/4n3/P4K2/3Q3R w k - 0 32",
+        "move": "d1f3",
+        "drop_cp": 1000.0,
+        "phase": "middlegame",
+        "structure": "semi-open",
+        "voted": [
+          "ctrl",
+          "thrift",
+          "psych",
+          "skate"
+        ],
+        "rationale": "JB18 Qf3 | skate +0.75 multi-purpose move | humble +0.19 quiet move with hidden depth | ctrl -0.25 | mood F.41 C.20 S.39 | focus +0.1 | blink no"
+      },
+      {
+        "game": "ref@1320 vs JB18@1987",
+        "ply": 35,
+        "fen": "r2q2k1/p1pp2pR/n2b2P1/1N1Pp3/1PQ2B2/P7/2P1BPP1/R3K3 b Q - 0 18",
+        "move": "c7c6",
+        "drop_cp": 1000.0,
+        "phase": "middlegame",
+        "structure": "closed",
+        "voted": [
+          "skate",
+          "conform"
+        ],
+        "rationale": "JB18 c6 | skate +0.71 multi-purpose move | ctrl -0.36 exchange balance | humble +0.05 | mood F.33 C.37 S.30 | focus -0.4 | blink no"
+      }
+    ]
+  }
+}

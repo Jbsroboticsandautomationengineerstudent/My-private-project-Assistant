@@ -1,0 +1,58 @@
+{
+ "0-1000": {
+  "moves": 532,
+  "acpl": 154.4,
+  "mistake_pct": 14.47,
+  "blunder_pct": 19.74,
+  "best_pct": 33.8
+ },
+ "1000-1200": {
+  "moves": 508,
+  "acpl": 100.2,
+  "mistake_pct": 13.58,
+  "blunder_pct": 9.25,
+  "best_pct": 39.4
+ },
+ "1200-1400": {
+  "moves": 567,
+  "acpl": 84.3,
+  "mistake_pct": 11.99,
+  "blunder_pct": 7.23,
+  "best_pct": 42.2
+ },
+ "1400-1600": {
+  "moves": 655,
+  "acpl": 56.6,
+  "mistake_pct": 8.7,
+  "blunder_pct": 4.43,
+  "best_pct": 47.8
+ },
+ "1600-1800": {
+  "moves": 766,
+  "acpl": 42.9,
+  "mistake_pct": 6.79,
+  "blunder_pct": 3.0,
+  "best_pct": 54.2
+ },
+ "1800-2000": {
+  "moves": 693,
+  "acpl": 44.2,
+  "mistake_pct": 7.79,
+  "blunder_pct": 2.74,
+  "best_pct": 52.7
+ },
+ "2000-2200": {
+  "moves": 804,
+  "acpl": 29.7,
+  "mistake_pct": 5.47,
+  "blunder_pct": 1.12,
+  "best_pct": 55.3
+ },
+ "2200-3000": {
+  "moves": 879,
+  "acpl": 29.9,
+  "mistake_pct": 5.23,
+  "blunder_pct": 1.25,
+  "best_pct": 55.1
+ }
+}

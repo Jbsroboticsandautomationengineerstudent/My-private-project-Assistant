@@ -5188,32 +5188,55 @@ static void *CAPEngineThreadEntry(void *arg) {
     return nullptr;
 }
 
+// Shared in-process engine state — protected by capEngineMtx.
+// Both CAPExternalEngineMove and CAPExternalJB18Move call
+// CAPStopActiveInProcessEngine() before spawning a new thread,
+// ensuring no two engine threads fight over STDIN_FILENO/STDOUT_FILENO.
+static pthread_mutex_t capEngineMtx = PTHREAD_MUTEX_INITIALIZER;
+
+enum CAPActiveEngine { kEngineNone, kEngineSF19, kEngineTriumviratus, kEngineJB18 };
+static CAPActiveEngine capActiveEngine = kEngineNone;
+static pthread_t capActiveThread = 0;
+static int capActiveWriteFd = -1;
+static int capActiveReadFd = -1;
+
+static void CAPStopActiveInProcessEngine(void) {
+    pthread_mutex_lock(&capEngineMtx);
+    if (capActiveThread != 0) {
+        if (capActiveWriteFd >= 0) {
+            CAPWrite(capActiveWriteFd, "quit\n");
+            close(capActiveWriteFd);
+            capActiveWriteFd = -1;
+        }
+        pthread_join(capActiveThread, nullptr);
+        if (capActiveReadFd >= 0) {
+            close(capActiveReadFd);
+            capActiveReadFd = -1;
+        }
+        capActiveThread = 0;
+        capActiveEngine = kEngineNone;
+    }
+    pthread_mutex_unlock(&capEngineMtx);
+}
+
 static BOOL CAPExternalEngineMove(const char *path, const char *fen,
                                   BOOL stockfish19, int requestedElo,
                                   std::string &bestMove) {
     if (!fen) return NO;
     CFAbsoluteTime started = CFAbsoluteTimeGetCurrent();
-    static int cachedInput = -1, cachedOutput = -1, cachedThreads = 0;
-    static pthread_t cachedThread = 0;
-    static BOOL cachedIsSF19 = NO;
+    static int cachedThreads = 0;
     static std::string humanLastFen, humanLastMove;
     static int humanLastPly = -1, humanLastElo = -1;
 
-    BOOL reused = stockfish19 && cachedThread != 0 && cachedIsSF19;
+    CAPActiveEngine wanted = stockfish19 ? kEngineSF19 : kEngineTriumviratus;
+    BOOL reused = (capActiveThread != 0 && capActiveEngine == wanted);
     int writeFd = -1, readFd = -1;
 
     if (reused) {
-        writeFd = cachedInput;
-        readFd = cachedOutput;
+        writeFd = capActiveWriteFd;
+        readFd = capActiveReadFd;
     } else {
-        if (cachedThread != 0) {
-            close(cachedInput);
-            pthread_join(cachedThread, nullptr);
-            close(cachedOutput);
-            cachedThread = 0;
-            cachedInput = cachedOutput = -1;
-            cachedThreads = 0;
-        }
+        CAPStopActiveInProcessEngine();
         int to_engine[2], from_engine[2];
         if (pipe(to_engine) != 0) return NO;
         if (pipe(from_engine) != 0) { close(to_engine[0]); close(to_engine[1]); return NO; }
@@ -5232,10 +5255,12 @@ static BOOL CAPExternalEngineMove(const char *path, const char *fen,
         }
         writeFd = to_engine[1];
         readFd = from_engine[0];
-        cachedThread = thread;
-        cachedInput = writeFd;
-        cachedOutput = readFd;
-        cachedIsSF19 = stockfish19;
+        pthread_mutex_lock(&capEngineMtx);
+        capActiveThread = thread;
+        capActiveWriteFd = writeFd;
+        capActiveReadFd = readFd;
+        capActiveEngine = wanted;
+        pthread_mutex_unlock(&capEngineMtx);
     }
     BOOL success = NO;
     std::string line;
@@ -5356,15 +5381,9 @@ done:
         return YES;
     }
     if (stockfish19) {
-        cachedInput = cachedOutput = -1;
         cachedThreads = 0;
     }
-    close(writeFd);
-    if (cachedThread != 0) {
-        pthread_join(cachedThread, nullptr);
-        cachedThread = 0;
-    }
-    close(readFd);
+    CAPStopActiveInProcessEngine();
     return success;
 }
 
@@ -6460,12 +6479,15 @@ static BOOL CAPExternalJB18Move(const char *fen, int elo, std::string &bestMove)
     }
 
     // JB-18 uses in-process SF19 with MultiPV to get scored moves
-    static int jb18WriteFd = -1, jb18ReadFd = -1;
-    static pthread_t jb18Thread = 0;
     static BOOL jb18Ready = NO;
 
-    BOOL reused = jb18Thread != 0;
-    if (!reused) {
+    BOOL reused = (capActiveThread != 0 && capActiveEngine == kEngineJB18);
+    int jb18WriteFd = -1, jb18ReadFd = -1;
+    if (reused) {
+        jb18WriteFd = capActiveWriteFd;
+        jb18ReadFd = capActiveReadFd;
+    } else {
+        CAPStopActiveInProcessEngine();
         int to_engine[2], from_engine[2];
         if (pipe(to_engine) != 0) return NO;
         if (pipe(from_engine) != 0) { close(to_engine[0]); close(to_engine[1]); return NO; }
@@ -6480,7 +6502,12 @@ static BOOL CAPExternalJB18Move(const char *fen, int elo, std::string &bestMove)
         }
         jb18WriteFd = to_engine[1];
         jb18ReadFd = from_engine[0];
-        jb18Thread = thread;
+        pthread_mutex_lock(&capEngineMtx);
+        capActiveThread = thread;
+        capActiveWriteFd = jb18WriteFd;
+        capActiveReadFd = jb18ReadFd;
+        capActiveEngine = kEngineJB18;
+        pthread_mutex_unlock(&capEngineMtx);
         jb18Ready = NO;
         NSLog(@"[JB-18] Started in-process SF19 for MultiPV");
     }
@@ -6535,16 +6562,11 @@ static BOOL CAPExternalJB18Move(const char *fen, int elo, std::string &bestMove)
     std::sort(scoredMoves.begin(), scoredMoves.end(),
               [](const auto &a, const auto &b) { return a.second > b.second; });
 
+jb18fail:
     if (!jb18success || scoredMoves.empty()) {
-        if (jb18Thread != 0) {
-            close(jb18WriteFd);
-            pthread_join(jb18Thread, nullptr);
-            close(jb18ReadFd);
-            jb18WriteFd = jb18ReadFd = -1;
-            jb18Thread = 0;
-            jb18Ready = NO;
-            jb18SentNewgame = NO;
-        }
+        CAPStopActiveInProcessEngine();
+        jb18Ready = NO;
+        jb18SentNewgame = NO;
         return NO;
     }
 

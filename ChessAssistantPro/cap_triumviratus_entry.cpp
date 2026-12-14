@@ -3,6 +3,8 @@
 // cap_triumviratus_main() in Triumviratus source/main.cpp.
 #include <unistd.h>
 #include <stdlib.h>
+#include <stdio.h>
+#include <iostream>
 
 extern int cap_triumviratus_main(int argc, char *argv[]);
 
@@ -14,6 +16,11 @@ void cap_triumviratus_run(int in_fd, int out_fd) {
     dup2(out_fd, STDOUT_FILENO);
     close(in_fd);
     close(out_fd);
+
+    clearerr(stdin);
+    clearerr(stdout);
+    std::cin.clear();
+    std::cout.clear();
 
     char *args[] = {(char *)"triumviratus", nullptr};
     cap_triumviratus_main(1, args);

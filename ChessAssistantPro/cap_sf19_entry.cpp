@@ -4,6 +4,8 @@
 // so we can call the full init+UCI sequence without symbol collision.
 #include <unistd.h>
 #include <stdlib.h>
+#include <stdio.h>
+#include <iostream>
 
 extern int cap_sf19_main(int argc, char *argv[]);
 
@@ -15,6 +17,11 @@ void cap_sf19_run(int in_fd, int out_fd) {
     dup2(out_fd, STDOUT_FILENO);
     close(in_fd);
     close(out_fd);
+
+    clearerr(stdin);
+    clearerr(stdout);
+    std::cin.clear();
+    std::cout.clear();
 
     char *args[] = {(char *)"stockfish19", nullptr};
     cap_sf19_main(1, args);

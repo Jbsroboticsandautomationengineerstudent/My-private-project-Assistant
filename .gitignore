@@ -13,3 +13,12 @@ chess_dylib_strings.txt
 *.pgn
 ChessAssistantPro/bliz_db.json
 ChessAssistantPro/bliz_db.json.gz
+
+# Large files (>100MB Git push protection)
+ChessAssistantPro/blitz_db.sqlite
+ChessAssistantPro/blitz_db.sqlite.gz
+ChessAssistantPro/bullet_db.sqlite
+ChessAssistantPro/bullet_db.sqlite.gz
+ChessAssistantPro/bliz_style.json
+ChessAssistantPro/bliz_style.json.gz
+*.onnx

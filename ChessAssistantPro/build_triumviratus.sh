@@ -8,8 +8,8 @@ NET_NAME=nn-consilium-plebis.nnue
 NET_URL="https://github.com/Tors3/Triumviratus/releases/download/v8.1/$NET_NAME"
 SOURCE_DIR=.build-sources/triumviratus
 CACHE_DIR=.asset-cache/triumviratus
-DEST_DIR=layout/usr/bin
-mkdir -p "$CACHE_DIR" "$DEST_DIR" .build-sources
+LIB_DIR=.asset-cache/lib
+mkdir -p "$CACHE_DIR" "$LIB_DIR" .build-sources
 
 if [[ ! -f "$CACHE_DIR/$NET_NAME" ]] || ! printf '%s  %s\n' "$NET_SHA256" "$CACHE_DIR/$NET_NAME" | shasum -a 256 -c - >/dev/null 2>&1; then
   curl --fail --location --retry 3 --output "$CACHE_DIR/$NET_NAME.tmp" "$NET_URL"
@@ -50,24 +50,53 @@ if 'cap_executable_path' not in source:
     path.write_text(source.replace(marker, marker + '\n' + patch, 1))
 PY
 
-if [[ -f "$DEST_DIR/triumviratus" ]] && xcrun lipo -archs "$DEST_DIR/triumviratus" 2>/dev/null | grep -qw arm64; then
-  echo "Triumviratus already built, skipping compilation"
+if [[ -f "$LIB_DIR/cap_triumviratus_merged.o" ]]; then
+  echo "Triumviratus in-process library already built, skipping compilation"
   exit 0
 fi
 
 SDK=$(xcrun --sdk iphoneos --show-sdk-path)
 CXX=$(xcrun --sdk iphoneos --find clang++)
 CC=$(xcrun --sdk iphoneos --find clang)
+AR=$(xcrun --find ar)
 TARGET_FLAGS="-target arm64-apple-ios17.0 -isysroot $SDK"
-CXXFLAGS="-std=c++17 -O3 -DNDEBUG -DNNUE_EMBEDDING_OFF -DTRIUMV_C2 -DTRIUMV5_THREATS_INCR -DUSE_POPCNT -DUSE_NEON=8 $TARGET_FLAGS -pthread -I. -Ifathom"
-CFLAGS="-O3 $TARGET_FLAGS -pthread -I. -Ifathom"
+CXXFLAGS="-std=c++17 -O3 -DNDEBUG -DNNUE_EMBEDDING_OFF -DTRIUMV_C2 -DTRIUMV5_THREATS_INCR -DUSE_POPCNT -DUSE_NEON=8 $TARGET_FLAGS -pthread -I. -Ifathom -fvisibility=hidden -fvisibility-inlines-hidden"
+CFLAGS="-O3 $TARGET_FLAGS -pthread -I. -Ifathom -fvisibility=hidden"
+
+# Rename main() to avoid symbol collision with the app
+sed -i '' 's/^int main(int argc/int cap_triumviratus_main(int argc/' "$SOURCE_DIR/source/main.cpp"
+# Dummy main for the Makefile link step (validates compilation)
+cat > "$SOURCE_DIR/source/cap_dummy_main.cpp" << 'DUMMY'
+int main(int, char*[]) { return 0; }
+DUMMY
+
+# Copy entry-point wrapper into the source tree
+cp cap_triumviratus_entry.cpp "$SOURCE_DIR/source/"
+
 make -C "$SOURCE_DIR/source" clean EXE=triumviratus_ios
 make -C "$SOURCE_DIR/source" -j "$(sysctl -n hw.ncpu)" EXE=triumviratus_ios \
   CXX="$CXX" CC="$CC" CXXFLAGS="$CXXFLAGS" CFLAGS="$CFLAGS" LIBS=-lm
-cp "$SOURCE_DIR/source/triumviratus_ios" "$DEST_DIR/triumviratus"
-cp "$CACHE_DIR/$NET_NAME" "$DEST_DIR/$NET_NAME"
-chmod 755 "$DEST_DIR/triumviratus"
-codesign --force --sign - "$DEST_DIR/triumviratus"
-file "$DEST_DIR/triumviratus"
-xcrun lipo -archs "$DEST_DIR/triumviratus" | grep -qw arm64
-otool -l "$DEST_DIR/triumviratus" | grep -A4 LC_BUILD_VERSION | grep -q 'platform 2'
+
+# Compile our entry point
+$CXX -std=c++17 $TARGET_FLAGS -O3 -DNDEBUG -fvisibility=hidden -fvisibility-inlines-hidden \
+  -c "$SOURCE_DIR/source/cap_triumviratus_entry.cpp" -o "$SOURCE_DIR/source/cap_triumviratus_entry.o"
+
+# Archive all .o files except the dummy main
+find "$SOURCE_DIR/source" -name '*.o' ! -name 'cap_dummy_main.o' -print0 \
+  | xargs -0 $AR rcs "$LIB_DIR/libcap_triumviratus_raw.a"
+
+# Merge into a single relocatable .o with all internal symbols localized.
+LD=$(xcrun --sdk iphoneos --find ld)
+$LD -r -arch arm64 -o "$LIB_DIR/cap_triumviratus_merged.o" \
+  -all_load "$LIB_DIR/libcap_triumviratus_raw.a" \
+  -exported_symbol _cap_triumviratus_run \
+  -exported_symbol _cap_triumviratus_main
+rm -f "$LIB_DIR/libcap_triumviratus_raw.a"
+
+# Bundle the NNUE network in the .deb layout
+LAYOUT_DIR="layout/Library/Application Support/ChessAssistantPro"
+mkdir -p "$LAYOUT_DIR"
+cp "$CACHE_DIR/$NET_NAME" "$LAYOUT_DIR/$NET_NAME"
+
+echo "Built cap_triumviratus_merged.o ($(du -h "$LIB_DIR/cap_triumviratus_merged.o" | cut -f1))"
+file "$LIB_DIR/cap_triumviratus_merged.o"

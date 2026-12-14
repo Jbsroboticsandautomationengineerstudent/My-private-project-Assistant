@@ -2,20 +2,22 @@
 .analysis_tools/
 .build-sources/
 .theos/
-layout/*
-!layout/var/
-layout/var/*
-!layout/var/jb/
-layout/var/jb/*
-!layout/var/jb/Library/
-layout/var/jb/Library/*
-!layout/var/jb/Library/Application Support/
-layout/var/jb/Library/Application Support/*
-!layout/var/jb/Library/Application Support/ChessAssistantPro/
-layout/var/jb/Library/Application Support/ChessAssistantPro/*
-!layout/var/jb/Library/Application Support/ChessAssistantPro/blitz_db.sqlite.gz
-!layout/var/jb/Library/Application Support/ChessAssistantPro/bullet_db.sqlite.gz
 packages/
 __pycache__/
 *.pyc
 *.deb
+
+# Large DB files (>100MB) must NOT be committed — deployed via Sideloadly File Sharing
+*.sqlite
+*.sqlite.gz
+
+# Layout: only track the directory structure and small data files
+layout/*
+!layout/Library/
+layout/Library/*
+!layout/Library/Application Support/
+layout/Library/Application Support/*
+!layout/Library/Application Support/ChessAssistantPro/
+layout/Library/Application Support/ChessAssistantPro/*
+!layout/Library/Application Support/ChessAssistantPro/.gitkeep
+!layout/Library/Application Support/ChessAssistantPro/nn-consilium-plebis.nnue

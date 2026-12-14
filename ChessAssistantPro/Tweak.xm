@@ -44,16 +44,17 @@
 #include <utility>
 #include <vector>
 
-extern char **environ;
+extern "C" void cap_sf19_run(int in_fd, int out_fd);
+extern "C" void cap_triumviratus_run(int in_fd, int out_fd);
 
-static NSString *const kModelPath = @"/var/jb/Library/Application Support/ChessAssistantPro/maia3_79m_int32.onnx";
+static NSString *kModelPath = nil;
 static NSString *const kStrengthEloKey = @"ChessAssist_ELO";
 static NSString *const kGodEngineKey = @"godEngineChoice";
 static NSString *const kWinEveryGameKey = @"ChessAssistantPro_WinEveryGame";
-static const char *kStockfish19Path = "/var/jb/usr/bin/stockfish19";
-static const char *kTriumviratusPath = "/var/jb/usr/bin/triumviratus";
-static const char *kJB18CorePath = "/var/jb/usr/bin/jb18core";
-static const char *kJB18DataDir = "/var/jb/usr/share/jb18";
+static const char *kStockfish19Path = NULL;
+static const char *kTriumviratusPath = NULL;
+static const char *kJB18CorePath = NULL;
+static const char *kJB18DataDir = NULL;
 static NSString *const kMaia3RatingKey = @"ChessAssistantPro_Maia3Rating";
 static const int kEloPresets[] = {
     400, 600, 800, 900, 1000, 1200, 1320,
@@ -63,7 +64,7 @@ static const int kEloPresetCount = sizeof(kEloPresets) / sizeof(kEloPresets[0]);
 static NSString *capLastOutgoingMove = nil;
 
 static BOOL capSuppressChessDylib = YES;
-static BOOL capOurEngineDrawing = NO;
+static std::atomic<uint64_t> capDrawingGeneration{0};
 
 static NSString *CAPEngineNameForGodVal(NSInteger godVal) {
     switch (godVal) {
@@ -142,6 +143,83 @@ static void CAPDiscLog(NSString *format, ...) {
             cursor += written;
             remaining -= (NSUInteger)written;
         }
+        close(fd);
+    });
+}
+
+// === Bundle-aware path resolution for jailed sideloaded IPA ===
+static NSString *CAPBundleResourcePath(NSString *name, NSString *ext) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSBundle *b = [NSBundle mainBundle];
+    NSString *fn = ext ? [name stringByAppendingPathExtension:ext] : name;
+    // 1. Documents/ (user-placed via Sideloadly File Sharing)
+    NSArray *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    if (docs.count > 0) {
+        NSString *p = [docs[0] stringByAppendingPathComponent:fn];
+        if ([fm fileExistsAtPath:p]) return p;
+    }
+    // 2. Sideloadly layout: Library/Application Support/ChessAssistantPro/
+    NSString *p = [[b bundlePath] stringByAppendingPathComponent:
+        [@"Library/Application Support/ChessAssistantPro/" stringByAppendingString:fn]];
+    if ([fm fileExistsAtPath:p]) return p;
+    // 3. Flat layout: ChessAssistantPro/
+    p = [[b bundlePath] stringByAppendingPathComponent:
+        [@"ChessAssistantPro/" stringByAppendingString:fn]];
+    if ([fm fileExistsAtPath:p]) return p;
+    // 4. NSBundle standard resource lookup
+    p = [b pathForResource:name ofType:ext];
+    if (p && [fm fileExistsAtPath:p]) return p;
+    return nil;
+}
+
+static void CAPResolvePaths(void) {
+    kModelPath = CAPBundleResourcePath(@"maia3_79m_int32", @"onnx");
+    NSString *sf19 = CAPBundleResourcePath(@"stockfish19", nil);
+    kStockfish19Path = sf19 ? strdup(sf19.fileSystemRepresentation) : NULL;
+    NSString *tri = CAPBundleResourcePath(@"triumviratus", nil);
+    kTriumviratusPath = tri ? strdup(tri.fileSystemRepresentation) : NULL;
+    NSString *jb18 = CAPBundleResourcePath(@"jb18core", nil);
+    kJB18CorePath = jb18 ? strdup(jb18.fileSystemRepresentation) : NULL;
+    NSString *jb18dir = CAPBundleResourcePath(@"jb18_openings", @"json");
+    kJB18DataDir = jb18dir ? strdup([jb18dir stringByDeletingLastPathComponent].fileSystemRepresentation) : NULL;
+    CAPDiscLog(@"[CAP-PATHS] Model=%@", kModelPath ?: @"(not found)");
+    CAPDiscLog(@"[CAP-PATHS] SF19=%s", kStockfish19Path ?: "(not found)");
+    CAPDiscLog(@"[CAP-PATHS] Triumviratus=%s", kTriumviratusPath ?: "(not found)");
+    CAPDiscLog(@"[CAP-PATHS] JB18=%s", kJB18CorePath ?: "(not found)");
+    CAPDiscLog(@"[CAP-PATHS] JB18Data=%s", kJB18DataDir ?: "(not found)");
+}
+
+// === Per-move structured audit log to Documents/cap_engine_audit.log ===
+static void CAPAuditLog(NSString *engine, NSString *source, NSString *move,
+                        NSString *fen, double elapsedMs) {
+    static dispatch_queue_t auditQueue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        auditQueue = dispatch_queue_create("com.jerich.cap.audit", DISPATCH_QUEUE_SERIAL);
+    });
+    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    if (paths.count == 0) return;
+    NSString *logPath = [paths[0] stringByAppendingPathComponent:@"cap_engine_audit.log"];
+    NSDateFormatter *df = [[NSDateFormatter alloc] init];
+    [df setDateFormat:@"yyyy-MM-dd'T'HH:mm:ss.SSS"];
+    NSString *ts = [df stringFromDate:[NSDate date]];
+    NSString *line = [NSString stringWithFormat:
+        @"[%@] engine=%@ source=%@ move=%@ elapsed=%.1fms fen=%@\n",
+        ts, engine ?: @"?", source ?: @"?", move ?: @"(none)", elapsedMs,
+        fen ?: @"(null)"];
+    dispatch_async(auditQueue, ^{
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSDictionary *attrs = [fm attributesOfItemAtPath:logPath error:nil];
+        if ([attrs fileSize] > 1048576) {
+            NSString *backup = [logPath stringByAppendingString:@".old"];
+            [fm removeItemAtPath:backup error:nil];
+            [fm moveItemAtPath:logPath toPath:backup error:nil];
+        }
+        const char *cpath = [logPath fileSystemRepresentation];
+        int fd = open(cpath, O_WRONLY | O_CREAT | O_APPEND, 0600);
+        if (fd < 0) return;
+        NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
+        write(fd, data.bytes, data.length);
         close(fd);
     });
 }
@@ -300,8 +378,13 @@ static void CAPApplyNeutering(BOOL suppress);
 
 static void CAPEnforceSF16State(void) {
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
-    BOOL wantEnabled = [d boolForKey:kSF16MaiaToggleKey];
-    capSuppressChessDylib = !wantEnabled;
+    NSInteger godVal = [d integerForKey:kGodEngineKey];
+    // godVal 0-5 = CAP engines: ALWAYS suppress Chess.dylib's SF16
+    if (godVal >= 0 && godVal <= 5) {
+        capSuppressChessDylib = YES;
+    } else {
+        capSuppressChessDylib = ![d boolForKey:kSF16MaiaToggleKey];
+    }
     [d setBool:YES forKey:@"ChessAssist_Enabled"];
     if (capSuppressChessDylib) {
         [d setBool:NO forKey:@"ChessAssist_UseMaia"];
@@ -524,8 +607,14 @@ static CAPSetPathIMP originalSetPath = nullptr;
 static void CAPSetPath(CAShapeLayer *layer, SEL selector, CGPathRef path) {
     if (CAPOriginalArrowCaller(__builtin_return_address(0))) {
         if (capSuppressChessDylib) {
-            layer.hidden = NO;
-            layer.opacity = 1.0;
+            uint64_t drawGen = capDrawingGeneration.load(std::memory_order_acquire);
+            uint64_t curGen = engineGeneration.load(std::memory_order_acquire);
+            if (drawGen == curGen && drawGen != 0) {
+                layer.hidden = NO;
+                layer.opacity = 1.0;
+            } else {
+                return;
+            }
         }
     }
     originalSetPath(layer, selector, path);
@@ -535,7 +624,9 @@ static CAPSetHiddenIMP originalSetHidden = nullptr;
 static void CAPSetHidden(CAShapeLayer *layer, SEL selector, BOOL hidden) {
     if (hidden && capSuppressChessDylib && layer.path &&
         CAPOriginalArrowCaller(__builtin_return_address(0))) {
-        return;
+        uint64_t drawGen = capDrawingGeneration.load(std::memory_order_acquire);
+        uint64_t curGen = engineGeneration.load(std::memory_order_acquire);
+        if (drawGen != curGen || drawGen == 0) return;
     }
     originalSetHidden(layer, selector, hidden);
 }
@@ -5084,56 +5175,67 @@ static int CAPFenPly(const char *fen) {
     return 2 * (fullmove - 1) + (side == "b" ? 1 : 0);
 }
 
+struct CAPEngineThreadCtx {
+    void (*fn)(int, int);
+    int in_fd;
+    int out_fd;
+};
+
+static void *CAPEngineThreadEntry(void *arg) {
+    CAPEngineThreadCtx *ctx = (CAPEngineThreadCtx *)arg;
+    ctx->fn(ctx->in_fd, ctx->out_fd);
+    delete ctx;
+    return nullptr;
+}
+
 static BOOL CAPExternalEngineMove(const char *path, const char *fen,
                                   BOOL stockfish19, int requestedElo,
                                   std::string &bestMove) {
-    if (!path || !fen || access(path, X_OK) != 0) return NO;
+    if (!fen) return NO;
     CFAbsoluteTime started = CFAbsoluteTimeGetCurrent();
-    // Accessed only from the serial God Engine queue. Keep Stockfish warm so
-    // later positions do not pay process launch and NNUE initialization costs.
     static int cachedInput = -1, cachedOutput = -1, cachedThreads = 0;
-    static pid_t cachedPid = 0;
+    static pthread_t cachedThread = 0;
+    static BOOL cachedIsSF19 = NO;
     static std::string humanLastFen, humanLastMove;
     static int humanLastPly = -1, humanLastElo = -1;
-    if (stockfish19 && cachedPid > 0) {
-        int status = 0;
-        pid_t exited;
-        do { exited = waitpid(cachedPid, &status, WNOHANG); }
-        while (exited < 0 && errno == EINTR);
-        if (exited != 0) {
-            close(cachedInput); close(cachedOutput);
+
+    BOOL reused = stockfish19 && cachedThread != 0 && cachedIsSF19;
+    int writeFd = -1, readFd = -1;
+
+    if (reused) {
+        writeFd = cachedInput;
+        readFd = cachedOutput;
+    } else {
+        if (cachedThread != 0) {
+            close(cachedInput);
+            pthread_join(cachedThread, nullptr);
+            close(cachedOutput);
+            cachedThread = 0;
             cachedInput = cachedOutput = -1;
-            cachedPid = 0;
             cachedThreads = 0;
         }
-    }
-    int input[2] = {-1, -1}, output[2] = {-1, -1};
-    pid_t pid = 0;
-    BOOL reused = stockfish19 && cachedPid > 0;
-    if (reused) {
-        input[1] = cachedInput;
-        output[0] = cachedOutput;
-        pid = cachedPid;
-    } else {
-        if (socketpair(AF_UNIX, SOCK_STREAM, 0, input) != 0) return NO;
-        if (pipe(output) != 0) { close(input[0]); close(input[1]); return NO; }
-        int noSigPipe = 1;
-        if (setsockopt(input[1], SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, sizeof(noSigPipe)) != 0) {
-            close(input[0]); close(input[1]); close(output[0]); close(output[1]);
+        int to_engine[2], from_engine[2];
+        if (pipe(to_engine) != 0) return NO;
+        if (pipe(from_engine) != 0) { close(to_engine[0]); close(to_engine[1]); return NO; }
+        fcntl(to_engine[1], F_SETNOSIGPIPE, 1);
+
+        auto *ctx = new CAPEngineThreadCtx{
+            stockfish19 ? cap_sf19_run : cap_triumviratus_run,
+            to_engine[0], from_engine[1]
+        };
+        pthread_t thread;
+        if (pthread_create(&thread, nullptr, CAPEngineThreadEntry, ctx) != 0) {
+            delete ctx;
+            close(to_engine[0]); close(to_engine[1]);
+            close(from_engine[0]); close(from_engine[1]);
             return NO;
         }
-        posix_spawn_file_actions_t actions;
-        posix_spawn_file_actions_init(&actions);
-        posix_spawn_file_actions_adddup2(&actions, input[0], STDIN_FILENO);
-        posix_spawn_file_actions_adddup2(&actions, output[1], STDOUT_FILENO);
-        posix_spawn_file_actions_adddup2(&actions, output[1], STDERR_FILENO);
-        posix_spawn_file_actions_addclose(&actions, input[1]);
-        posix_spawn_file_actions_addclose(&actions, output[0]);
-        char *const arguments[] = {const_cast<char *>(path), nullptr};
-        int status = posix_spawn(&pid, path, &actions, nullptr, arguments, environ);
-        posix_spawn_file_actions_destroy(&actions);
-        close(input[0]); close(output[1]);
-        if (status != 0) { close(input[1]); close(output[0]); return NO; }
+        writeFd = to_engine[1];
+        readFd = from_engine[0];
+        cachedThread = thread;
+        cachedInput = writeFd;
+        cachedOutput = readFd;
+        cachedIsSF19 = stockfish19;
     }
     BOOL success = NO;
     std::string line;
@@ -5185,33 +5287,39 @@ static BOOL CAPExternalEngineMove(const char *path, const char *fen,
     }
     CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + 5.0;
     if (!reused) {
-        if (!CAPWrite(input[1], "uci\n") || !CAPWaitForLine(output[0], "uciok", deadline)) goto done;
-        if (stockfish19 && !CAPWrite(input[1], "setoption name Hash value 32\n")) goto done;
+        if (!CAPWrite(writeFd, "uci\n") || !CAPWaitForLine(readFd, "uciok", deadline)) goto done;
+        if (stockfish19 && !CAPWrite(writeFd, "setoption name Hash value 32\n")) goto done;
+        if (!stockfish19) {
+            NSString *nnuePath = CAPBundleResourcePath(@"nn-consilium-plebis", @"nnue");
+            if (nnuePath) {
+                std::string cmd = "setoption name EvalFile value " + std::string(nnuePath.UTF8String) + "\n";
+                CAPWrite(writeFd, cmd);
+            }
+        }
         if (stockfish19) HEInvalidateConfiguration();
     }
     if (stockfish19) {
-        // All ELOs use the HE system with MultiPV — unified path
         for (NSString *command in HEConfigureCommands(requestedElo)) {
             if ([command hasPrefix:@"go "]) {
                 humanGo = command;
             } else if ([command isEqualToString:@"setoption name Threads value 1"]) {
                 if (cachedThreads != 1) {
-                    if (!CAPWrite(input[1], "setoption name Threads value 1\n")) goto done;
+                    if (!CAPWrite(writeFd, "setoption name Threads value 1\n")) goto done;
                     cachedThreads = 1;
                 }
-            } else if (!CAPWrite(input[1], std::string(command.UTF8String) + "\n")) goto done;
+            } else if (!CAPWrite(writeFd, std::string(command.UTF8String) + "\n")) goto done;
         }
         if (!humanGo) goto done;
         HEResetLines();
         NSLog(@"[ChessAssistantPro] HE band ELO=%d ply=%d %@",
               requestedElo, ply, humanGo);
     }
-    if (!CAPWrite(input[1], "isready\n") || !CAPWaitForLine(output[0], "readyok", deadline)) goto done;
-    if (!CAPWrite(input[1], std::string("position fen ") + fen + "\n")) goto done;
-    if (!CAPWrite(input[1], heActive ? std::string(humanGo.UTF8String) + "\n" :
+    if (!CAPWrite(writeFd, "isready\n") || !CAPWaitForLine(readFd, "readyok", deadline)) goto done;
+    if (!CAPWrite(writeFd, std::string("position fen ") + fen + "\n")) goto done;
+    if (!CAPWrite(writeFd, heActive ? std::string(humanGo.UTF8String) + "\n" :
                            "go depth 16\n")) goto done;
     deadline = CFAbsoluteTimeGetCurrent() + (stockfish19 ? 5.0 : 15.0);
-    while (CAPReadLine(output[0], line, deadline)) {
+    while (CAPReadLine(readFd, line, deadline)) {
         if (line.find("CRITICAL ERROR") != std::string::npos) break;
         if (line.compare(0, 9, "bestmove ") != 0) {
             if (heActive) HEParseInfo(line.c_str());
@@ -5242,7 +5350,6 @@ static BOOL CAPExternalEngineMove(const char *path, const char *fen,
     }
 done:
     if (stockfish19 && success) {
-        cachedInput = input[1]; cachedOutput = output[0]; cachedPid = pid;
         NSLog(@"[ChessAssistantPro] Stockfish 19 bestmove %s in %.0f ms (%@)",
               bestMove.c_str(), (CFAbsoluteTimeGetCurrent() - started) * 1000.0,
               reused ? @"warm" : @"cold");
@@ -5250,12 +5357,14 @@ done:
     }
     if (stockfish19) {
         cachedInput = cachedOutput = -1;
-        cachedPid = 0;
         cachedThreads = 0;
     }
-    close(input[1]); close(output[0]);
-    kill(pid, SIGKILL);
-    while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
+    close(writeFd);
+    if (cachedThread != 0) {
+        pthread_join(cachedThread, nullptr);
+        cachedThread = 0;
+    }
+    close(readFd);
     return success;
 }
 
@@ -6135,22 +6244,33 @@ static NSString *CAPDecompressGzToDocuments(NSString *gzPath, NSString *dbName, 
     NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
     if (paths.count == 0) return nil;
     NSString *destPath = [paths[0] stringByAppendingPathComponent:dbName];
-    if ([[NSFileManager defaultManager] fileExistsAtPath:destPath]) return destPath;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if ([fm fileExistsAtPath:destPath]) return destPath;
 
-    CAPDiscLog(@"[%s] Decompressing %@ → %@ (first launch, please wait)...", tag,
-          [gzPath lastPathComponent], destPath);
+    NSString *tmpPath = [destPath stringByAppendingString:@".tmp"];
+    if ([fm fileExistsAtPath:tmpPath]) {
+        [fm removeItemAtPath:tmpPath error:nil];
+    }
+
+    CAPDiscLog(@"[%s] Decompressing %@ (streaming 256KB chunks, atomic rename)...", tag,
+          [gzPath lastPathComponent]);
 
     gzFile gz = gzopen([gzPath fileSystemRepresentation], "rb");
     if (!gz) { CAPDiscLog(@"[%s] gzopen failed for %@", tag, gzPath); return nil; }
 
-    FILE *out = fopen([destPath fileSystemRepresentation], "wb");
-    if (!out) { gzclose(gz); CAPDiscLog(@"[%s] fopen failed for %@", tag, destPath); return nil; }
+    FILE *out = fopen([tmpPath fileSystemRepresentation], "wb");
+    if (!out) { gzclose(gz); CAPDiscLog(@"[%s] fopen failed for %@", tag, tmpPath); return nil; }
 
     uint8_t buf[262144];
     int n;
     size_t total = 0;
     while ((n = gzread(gz, buf, sizeof(buf))) > 0) {
-        fwrite(buf, 1, n, out);
+        if (fwrite(buf, 1, n, out) != (size_t)n) {
+            CAPDiscLog(@"[%s] fwrite failed at %zu bytes", tag, total);
+            fclose(out); gzclose(gz);
+            [fm removeItemAtPath:tmpPath error:nil];
+            return nil;
+        }
         total += n;
     }
     fclose(out);
@@ -6158,48 +6278,64 @@ static NSString *CAPDecompressGzToDocuments(NSString *gzPath, NSString *dbName, 
 
     if (total == 0) {
         CAPDiscLog(@"[%s] DB FAILED TO LOAD — decompression produced 0 bytes from %@", tag, gzPath);
-        [[NSFileManager defaultManager] removeItemAtPath:destPath error:nil];
+        [fm removeItemAtPath:tmpPath error:nil];
         return nil;
+    }
+    NSError *renameErr = nil;
+    if (![fm moveItemAtPath:tmpPath toPath:destPath error:&renameErr]) {
+        CAPDiscLog(@"[%s] Atomic rename failed: %@ — trying direct", tag, renameErr);
+        [fm removeItemAtPath:destPath error:nil];
+        [fm moveItemAtPath:tmpPath toPath:destPath error:nil];
     }
     CAPDiscLog(@"[%s] Decompressed %zu bytes to %@", tag, total, destPath);
     return destPath;
 }
 
 static NSString *CAPFindOrDecompressDB(NSString *dbName, NSString *gzName, const char *tag) {
-    NSArray *sqliteCandidates = @[
-        [@"/var/jb/Library/Application Support/ChessAssistantPro/" stringByAppendingString:dbName],
-        [@"/Library/Application Support/ChessAssistantPro/" stringByAppendingString:dbName],
-        [[[NSBundle mainBundle] bundlePath] stringByAppendingPathComponent:dbName]
-    ];
-    for (NSString *c in sqliteCandidates) {
-        if ([[NSFileManager defaultManager] fileExistsAtPath:c]) {
-            CAPDiscLog(@"[%s] Found .sqlite at: %@", tag, c);
-            return c;
-        }
-        CAPDiscLog(@"[%s] Not at: %@", tag, c);
-    }
-    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
-    if (paths.count > 0) {
-        NSString *docDB = [paths[0] stringByAppendingPathComponent:dbName];
-        if ([[NSFileManager defaultManager] fileExistsAtPath:docDB]) {
-            CAPDiscLog(@"[%s] Found decompressed .sqlite in Documents: %@", tag, docDB);
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *bundlePath = [[NSBundle mainBundle] bundlePath];
+    // Priority 1: Documents/ (user-dropped via Sideloadly File Sharing)
+    NSArray *docPaths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    if (docPaths.count > 0) {
+        NSString *docDB = [docPaths[0] stringByAppendingPathComponent:dbName];
+        if ([fm fileExistsAtPath:docDB]) {
+            CAPDiscLog(@"[%s] Found .sqlite in Documents: %@", tag, docDB);
             return docDB;
         }
-        CAPDiscLog(@"[%s] Not in Documents: %@", tag, docDB);
+    }
+    // Priority 2: Sideloadly layout in bundle
+    NSString *p = [bundlePath stringByAppendingPathComponent:
+        [@"Library/Application Support/ChessAssistantPro/" stringByAppendingString:dbName]];
+    if ([fm fileExistsAtPath:p]) { CAPDiscLog(@"[%s] Found at: %@", tag, p); return p; }
+    // Priority 3: Flat layout in bundle
+    p = [bundlePath stringByAppendingPathComponent:[@"ChessAssistantPro/" stringByAppendingString:dbName]];
+    if ([fm fileExistsAtPath:p]) { CAPDiscLog(@"[%s] Found at: %@", tag, p); return p; }
+    // Priority 4: NSBundle standard lookup
+    p = [[NSBundle mainBundle] pathForResource:[dbName stringByDeletingPathExtension]
+                                        ofType:[dbName pathExtension]];
+    if (p && [fm fileExistsAtPath:p]) { CAPDiscLog(@"[%s] Found at: %@", tag, p); return p; }
+    // Now try .gz at same 4 priorities
+    if (docPaths.count > 0) {
+        NSString *docGz = [docPaths[0] stringByAppendingPathComponent:gzName];
+        if ([fm fileExistsAtPath:docGz]) {
+            CAPDiscLog(@"[%s] Found .gz in Documents: %@ — decompressing...", tag, docGz);
+            return CAPDecompressGzToDocuments(docGz, dbName, tag);
+        }
     }
     NSArray *gzCandidates = @[
-        [@"/var/jb/Library/Application Support/ChessAssistantPro/" stringByAppendingString:gzName],
-        [@"/Library/Application Support/ChessAssistantPro/" stringByAppendingString:gzName],
-        [[[NSBundle mainBundle] bundlePath] stringByAppendingPathComponent:gzName]
+        [bundlePath stringByAppendingPathComponent:
+            [@"Library/Application Support/ChessAssistantPro/" stringByAppendingString:gzName]],
+        [bundlePath stringByAppendingPathComponent:[@"ChessAssistantPro/" stringByAppendingString:gzName]],
+        [bundlePath stringByAppendingPathComponent:gzName]
     ];
     for (NSString *gz in gzCandidates) {
-        if ([[NSFileManager defaultManager] fileExistsAtPath:gz]) {
+        if ([fm fileExistsAtPath:gz]) {
             CAPDiscLog(@"[%s] Found .gz at: %@ — decompressing to Documents...", tag, gz);
             return CAPDecompressGzToDocuments(gz, dbName, tag);
         }
-        CAPDiscLog(@"[%s] No .gz at: %@", tag, gz);
     }
-    CAPDiscLog(@"[%s] DB FAILED TO LOAD — no .sqlite or .gz found in any search path", tag);
+    CAPAuditLog(nil, @"db_not_found", nil, nil, 0);
+    CAPDiscLog(@"[%s] DB NOT FOUND — searched Documents, bundle layout, bundle root", tag);
     return nil;
 }
 
@@ -6280,8 +6416,6 @@ static bool CAPQuerySQLiteDB(sqlite3_stmt *stmt, const char *epd,
 static BOOL CAPExternalJB18Move(const char *fen, int elo, std::string &bestMove) {
     if (!fen) return NO;
     JB18EloParams ep = JB18InterpolateElo(elo);
-    static int jb18Input = -1, jb18Output = -1;
-    static pid_t jb18Pid = 0;
     static int jb18LastPly = -1;
     static BOOL jb18SentNewgame = NO;
 
@@ -6325,122 +6459,90 @@ static BOOL CAPExternalJB18Move(const char *fen, int elo, std::string &bestMove)
         return YES;
     }
 
-    if (access(kJB18CorePath, X_OK) != 0) return NO;
+    // JB-18 uses in-process SF19 with MultiPV to get scored moves
+    static int jb18WriteFd = -1, jb18ReadFd = -1;
+    static pthread_t jb18Thread = 0;
+    static BOOL jb18Ready = NO;
 
-    // Check if the warm process is still alive
-    if (jb18Pid > 0) {
-        int wstat = 0;
-        pid_t exited;
-        do { exited = waitpid(jb18Pid, &wstat, WNOHANG); }
-        while (exited < 0 && errno == EINTR);
-        if (exited != 0) {
-            close(jb18Input); close(jb18Output);
-            jb18Input = jb18Output = -1;
-            jb18Pid = 0;
-            jb18SentNewgame = NO;
-        }
-    }
-
-    // Spawn jb18core if needed
-    BOOL reused = jb18Pid > 0;
-    int inFd = -1, outFd = -1;
-    pid_t pid = 0;
-    if (reused) {
-        inFd = jb18Input;
-        outFd = jb18Output;
-        pid = jb18Pid;
-    } else {
-        int input[2] = {-1, -1}, output[2] = {-1, -1};
-        if (socketpair(AF_UNIX, SOCK_STREAM, 0, input) != 0) return NO;
-        if (pipe(output) != 0) { close(input[0]); close(input[1]); return NO; }
-        int noSigPipe = 1;
-        if (setsockopt(input[1], SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, sizeof(noSigPipe)) != 0) {
-            close(input[0]); close(input[1]); close(output[0]); close(output[1]);
+    BOOL reused = jb18Thread != 0;
+    if (!reused) {
+        int to_engine[2], from_engine[2];
+        if (pipe(to_engine) != 0) return NO;
+        if (pipe(from_engine) != 0) { close(to_engine[0]); close(to_engine[1]); return NO; }
+        fcntl(to_engine[1], F_SETNOSIGPIPE, 1);
+        auto *ctx = new CAPEngineThreadCtx{cap_sf19_run, to_engine[0], from_engine[1]};
+        pthread_t thread;
+        if (pthread_create(&thread, nullptr, CAPEngineThreadEntry, ctx) != 0) {
+            delete ctx;
+            close(to_engine[0]); close(to_engine[1]);
+            close(from_engine[0]); close(from_engine[1]);
             return NO;
         }
-        posix_spawn_file_actions_t actions;
-        posix_spawn_file_actions_init(&actions);
-        posix_spawn_file_actions_adddup2(&actions, input[0], STDIN_FILENO);
-        posix_spawn_file_actions_adddup2(&actions, output[1], STDOUT_FILENO);
-        posix_spawn_file_actions_adddup2(&actions, output[1], STDERR_FILENO);
-        posix_spawn_file_actions_addclose(&actions, input[1]);
-        posix_spawn_file_actions_addclose(&actions, output[0]);
-        char *const arguments[] = {const_cast<char *>(kJB18CorePath), nullptr};
-        int status = posix_spawn(&pid, kJB18CorePath, &actions, nullptr, arguments, environ);
-        posix_spawn_file_actions_destroy(&actions);
-        close(input[0]); close(output[1]);
-        if (status != 0) { close(input[1]); close(output[0]); return NO; }
-        inFd = input[1];
-        outFd = output[0];
-        jb18Input = inFd;
-        jb18Output = outFd;
-        jb18Pid = pid;
-        jb18SentNewgame = NO;
-        NSLog(@"[JB-18] Spawned jb18core pid=%d", (int)pid);
+        jb18WriteFd = to_engine[1];
+        jb18ReadFd = from_engine[0];
+        jb18Thread = thread;
+        jb18Ready = NO;
+        NSLog(@"[JB-18] Started in-process SF19 for MultiPV");
     }
 
-    auto writeLine = [&](const char *cmd) {
-        std::string line(cmd);
-        line += '\n';
-        write(inFd, line.c_str(), line.size());
-    };
-
-    // Send newgame only on actual new game (resets TT)
-    if (isNewGame || !jb18SentNewgame) {
-        writeLine("newgame");
-        jb18SentNewgame = YES;
+    CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + 5.0;
+    if (!jb18Ready) {
+        if (!CAPWrite(jb18WriteFd, "uci\n") || !CAPWaitForLine(jb18ReadFd, "uciok", deadline)) goto jb18fail;
+        CAPWrite(jb18WriteFd, "setoption name Hash value 16\n");
+        CAPWrite(jb18WriteFd, "setoption name Threads value 1\n");
+        jb18Ready = YES;
     }
 
-    char scoreBuf[512];
-    snprintf(scoreBuf, sizeof(scoreBuf), "score -1 %d %d fen %s",
-             ep.depth, ep.timeMs, fen);
-    writeLine(scoreBuf);
-
-    BOOL success = NO;
-    char buf[8192];
-    std::string accumulated;
-    std::vector<std::pair<std::string, int>> scoredMoves;
-
-    while (true) {
-        ssize_t n = read(outFd, buf, sizeof(buf) - 1);
-        if (n <= 0) {
-            // Process died mid-read; invalidate cache
-            jb18Input = jb18Output = -1;
-            jb18Pid = 0;
-            jb18SentNewgame = NO;
-            break;
+    {
+        char mpvBuf[128];
+        snprintf(mpvBuf, sizeof(mpvBuf), "setoption name MultiPV value 20\n");
+        if (!CAPWrite(jb18WriteFd, mpvBuf)) goto jb18fail;
+        if (isNewGame || !jb18SentNewgame) {
+            CAPWrite(jb18WriteFd, "ucinewgame\n");
+            jb18SentNewgame = YES;
         }
-        buf[n] = '\0';
-        accumulated += buf;
-        size_t pos;
-        while ((pos = accumulated.find('\n')) != std::string::npos) {
-            std::string line = accumulated.substr(0, pos);
-            accumulated.erase(0, pos + 1);
-            if (line.compare(0, 7, "result ") == 0) {
-                std::istringstream iss(line);
-                std::string token;
-                iss >> token; // "result"
-                iss >> token; // depth
-                iss >> token; // nodes
-                iss >> token; // seldepth
-                std::string moveUci;
-                int moveScore;
-                while (iss >> moveUci >> moveScore)
-                    scoredMoves.push_back({moveUci, moveScore});
-                if (!scoredMoves.empty()) success = YES;
-                goto done;
+        if (!CAPWrite(jb18WriteFd, "isready\n") || !CAPWaitForLine(jb18ReadFd, "readyok", deadline)) goto jb18fail;
+        if (!CAPWrite(jb18WriteFd, std::string("position fen ") + fen + "\n")) goto jb18fail;
+        char goBuf[128];
+        snprintf(goBuf, sizeof(goBuf), "go depth %d movetime %d\n", ep.depth, ep.timeMs);
+        if (!CAPWrite(jb18WriteFd, goBuf)) goto jb18fail;
+    }
+
+    BOOL jb18success = NO;
+    std::vector<std::pair<std::string, int>> scoredMoves;
+    {
+        std::string line;
+        deadline = CFAbsoluteTimeGetCurrent() + 8.0;
+        while (CAPReadLine(jb18ReadFd, line, deadline)) {
+            if (line.find("info ") == 0 && line.find(" multipv ") != std::string::npos &&
+                line.find(" score cp ") != std::string::npos && line.find(" pv ") != std::string::npos) {
+                size_t cpPos = line.find(" score cp ") + 10;
+                int cp = atoi(line.c_str() + cpPos);
+                size_t pvPos = line.find(" pv ") + 4;
+                size_t pvEnd = line.find(' ', pvPos);
+                std::string move = (pvEnd == std::string::npos) ? line.substr(pvPos) : line.substr(pvPos, pvEnd - pvPos);
+                size_t dpPos = line.find("depth ");
+                int dp = dpPos != std::string::npos ? atoi(line.c_str() + dpPos + 6) : 0;
+                if (dp == ep.depth && CAPUciMove(move))
+                    scoredMoves.push_back({move, cp});
+            }
+            if (line.compare(0, 9, "bestmove ") == 0) {
+                if (!scoredMoves.empty()) jb18success = YES;
+                break;
             }
         }
     }
-done:
-    if (!success || scoredMoves.empty()) {
-        // Core failed; kill it so next call spawns fresh
-        if (jb18Pid > 0) {
-            close(jb18Input); close(jb18Output);
-            kill(jb18Pid, SIGKILL);
-            while (waitpid(jb18Pid, nullptr, 0) < 0 && errno == EINTR) {}
-            jb18Input = jb18Output = -1;
-            jb18Pid = 0;
+    std::sort(scoredMoves.begin(), scoredMoves.end(),
+              [](const auto &a, const auto &b) { return a.second > b.second; });
+
+    if (!jb18success || scoredMoves.empty()) {
+        if (jb18Thread != 0) {
+            close(jb18WriteFd);
+            pthread_join(jb18Thread, nullptr);
+            close(jb18ReadFd);
+            jb18WriteFd = jb18ReadFd = -1;
+            jb18Thread = 0;
+            jb18Ready = NO;
             jb18SentNewgame = NO;
         }
         return NO;
@@ -6908,10 +7010,12 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
         return;
     }
     if (!capSuppressChessDylib) {
-        CAPDiscLog(@">>> SF16 ON — passing through to Chess.dylib's own SF16 engine");
+        CAPDiscLog(@">>> SF16 explicitly enabled — passing through to Chess.dylib");
+        CAPAuditLog(@"SF16", @"chess_dylib_passthrough", nil, nil, 0);
         originalEngineGo(fen, arg1, arg2, arg3, callback);
         return;
     }
+    CFAbsoluteTime capAuditStart = CFAbsoluteTimeGetCurrent();
     uint64_t request = engineGeneration.fetch_add(1) + 1;
     size_t length = fen ? strnlen(fen, 256) : 0;
     NSString *position = length > 0 && length < 256 ?
@@ -6933,9 +7037,8 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
     if (length == 0 || length >= 256 || strpbrk(fen, "\r\n")) {
         if (godVal == 4 || godVal == 5) return;
         if (capSuppressChessDylib) return;
-        capOurEngineDrawing = YES;
+        capDrawingGeneration.store(request, std::memory_order_release);
         originalEngineGo(fen, arg1, arg2, arg3, forwarded);
-        capOurEngineDrawing = NO;
         return;
     }
     int requestedElo = CAPRequestedStockfishElo();
@@ -6959,21 +7062,14 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
     BOOL useJB18 = selectedEngine == CAPAutoEngineJB18;
     BOOL useTriumviratus = selectedEngine == CAPAutoEngineTriumviratus;
     BOOL useMaia3 = selectedEngine == CAPAutoEngineMaia3;
-    if (!useJB18 && !useMaia3 && !useBlitz && !useBullet &&
-        access(useTriumviratus ? kTriumviratusPath : kStockfish19Path, X_OK) != 0 &&
-        access(kStockfish19Path, X_OK) != 0) {
-        if (capSuppressChessDylib) return;
-        capOurEngineDrawing = YES;
-        originalEngineGo(fen, arg1, arg2, arg3, forwarded);
-        capOurEngineDrawing = NO;
-        return;
+    if (!useJB18 && !useMaia3 && !useBlitz && !useBullet) {
+        // In-process engines (linked into dylib) are always available
     }
     if (!position) {
         if (useBlitz || useBullet) return;
         if (capSuppressChessDylib) return;
-        capOurEngineDrawing = YES;
+        capDrawingGeneration.store(request, std::memory_order_release);
         originalEngineGo(fen, arg1, arg2, arg3, forwarded);
-        capOurEngineDrawing = NO;
         return;
     }
     if (useBlitz || useBullet) {
@@ -6986,17 +7082,21 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
             stmt = useBlitz ? blitzStmt : bulletStmt;
         }
         if (!stmt) {
-            CAPDiscLog(@"[%s] DB FAILED TO LOAD — returning empty, NO fallback", tag);
-            return;
+            CAPDiscLog(@"[%s] DB not loaded — falling back to Maia3 ONNX", tag);
+            CAPAuditLog(CAPEngineNameForGodVal(godVal), @"db_not_loaded_fallback_maia3", nil, position,
+                        (CFAbsoluteTimeGetCurrent() - capAuditStart) * 1000.0);
+            goto blitz_bullet_fallback;
         }
 
         std::string epd = JB18FenToEPD(fen);
         CAPDiscLog(@"[%s] EPD hash: [%s]", tag, epd.c_str());
         std::vector<DBCandidate> cands;
         if (!CAPQuerySQLiteDB(stmt, epd.c_str(), cands)) {
-            CAPUILog(@"%s: position not in database — no suggestion", tag);
-            CAPDiscLog(@"[%s] Position NOT in database — returning empty, NO fallback", tag);
-            return;
+            CAPUILog(@"%s: position not in database — falling back to Maia3", tag);
+            CAPDiscLog(@"[%s] Position NOT in database — falling back to Maia3 ONNX", tag);
+            CAPAuditLog(CAPEngineNameForGodVal(godVal), useBlitz ? @"blitz_db_miss" : @"bullet_db_miss",
+                        nil, position, (CFAbsoluteTimeGetCurrent() - capAuditStart) * 1000.0);
+            goto blitz_bullet_fallback;
         }
         CAPDiscLog(@"[%s] Found %d candidate moves in database", tag, (int)cands.size());
         int total = 0;
@@ -7023,9 +7123,11 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
               lines[0].value, 100, lines[0].value);
         CAPUILog(@"suggest: %s %s (from %d candidates)", tag, chosenMove.c_str(), (int)cands.size());
         CAPDiscLog(@">>> MOVE DELIVERED BY %s: %s", tag, chosenMove.c_str());
-        capOurEngineDrawing = YES;
+        CAPAuditLog(CAPEngineNameForGodVal(godVal), useBlitz ? @"blitz_db" : @"bullet_db",
+                    @(chosenMove.c_str()), position,
+                    (CFAbsoluteTimeGetCurrent() - capAuditStart) * 1000.0);
+        capDrawingGeneration.store(request, std::memory_order_release);
         forwarded(lines, lineCount);
-        capOurEngineDrawing = NO;
         struct { EngineLine l[2]; } lc = {};
         memcpy(lc.l, lines, sizeof(lc.l));
         int countCopy = lineCount;
@@ -7033,18 +7135,51 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             if (engineGeneration.load() != request) return;
-            capOurEngineDrawing = YES;
+            capDrawingGeneration.store(request, std::memory_order_release);
             fwdCopy(lc.l, countCopy);
-            capOurEngineDrawing = NO;
         });
+        return;
+    blitz_bullet_fallback:
+        if (CAPMaiaSession()) {
+            CAPDiscLog(@"[FALLBACK] Blitz/Bullet DB miss — using Maia3 ONNX");
+            int fbRating = kMaia3RatingDefault;
+            BOOL fbBlack = strstr(fen, " b ") != nullptr;
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+                if (engineGeneration.load() != request) return;
+                CAPMaia3Result r = CAPMaia3DirectONNX(fen, fbRating);
+                if (r.count == 0) {
+                    CAPAuditLog(CAPEngineNameForGodVal(godVal), @"fallback_maia3_failed", nil, position,
+                                (CFAbsoluteTimeGetCurrent() - capAuditStart) * 1000.0);
+                    return;
+                }
+                EngineLine fbLines[3] = {};
+                for (int i = 0; i < r.count; i++) {
+                    std::string uci = CAPMaia3DecodeIndex(r.indices[i], fbBlack);
+                    if (uci.size() >= 4)
+                        strlcpy(fbLines[i].move, uci.c_str(), sizeof(fbLines[i].move));
+                    fbLines[i].value = (int)(r.probs[i] * 1000);
+                }
+                CAPAuditLog(CAPEngineNameForGodVal(godVal),
+                            useBlitz ? @"blitz_fallback_maia3" : @"bullet_fallback_maia3",
+                            @(fbLines[0].move), position,
+                            (CFAbsoluteTimeGetCurrent() - capAuditStart) * 1000.0);
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (engineGeneration.load() != request) return;
+                    capDrawingGeneration.store(request, std::memory_order_release);
+                    forwarded(fbLines, r.count);
+                });
+            });
+        } else {
+            CAPDiscLog(@"[FALLBACK] DB miss + Maia3 unavailable — no arrow (SF16 suppressed)");
+            CAPAuditLog(CAPEngineNameForGodVal(godVal), @"all_fallbacks_exhausted", nil, position,
+                        (CFAbsoluteTimeGetCurrent() - capAuditStart) * 1000.0);
+        }
         return;
     }
     if (useMaia3) {
         if (!CAPMaiaSession()) {
-            if (capSuppressChessDylib) return;
-            capOurEngineDrawing = YES;
-            originalEngineGo(fen, arg1, arg2, arg3, forwarded);
-            capOurEngineDrawing = NO;
+            CAPAuditLog(@"Maia3", @"onnx_session_failed", nil, position,
+                        (CFAbsoluteTimeGetCurrent() - capAuditStart) * 1000.0);
             return;
         }
         int maia3Rating = (int)[[NSUserDefaults standardUserDefaults]
@@ -7057,12 +7192,8 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
             if (engineGeneration.load() != request) return;
             CAPMaia3Result r = CAPMaia3DirectONNX(fen, maia3Rating);
             if (r.count == 0) {
-                if (capSuppressChessDylib) return;
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    capOurEngineDrawing = YES;
-                    originalEngineGo(position.UTF8String, arg1, arg2, arg3, forwarded);
-                    capOurEngineDrawing = NO;
-                });
+                CAPAuditLog(@"Maia3", @"maia3_onnx_zero_results", nil, position,
+                            (CFAbsoluteTimeGetCurrent() - capAuditStart) * 1000.0);
                 return;
             }
             EngineLine lines[3] = {};
@@ -7072,16 +7203,12 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
                     strlcpy(lines[i].move, uci.c_str(), sizeof(lines[i].move));
                 lines[i].value = (int)(r.probs[i] * 1000);
             }
-            NSLog(@"[Maia3-direct] rating=%d: %s %.1f%%, %s %.1f%%, %s %.1f%%",
-                  maia3Rating,
-                  r.count > 0 ? lines[0].move : "-", r.count > 0 ? r.probs[0]*100 : 0,
-                  r.count > 1 ? lines[1].move : "-", r.count > 1 ? r.probs[1]*100 : 0,
-                  r.count > 2 ? lines[2].move : "-", r.count > 2 ? r.probs[2]*100 : 0);
             CAPUILog(@"suggest: MAIA3 %s (rating=%d)", r.count > 0 ? lines[0].move : "-", maia3Rating);
             CAPDiscLog(@">>> MOVE DELIVERED BY MAIA3: %s", r.count > 0 ? lines[0].move : "-");
-            capOurEngineDrawing = YES;
+            CAPAuditLog(@"Maia3", @"maia3_onnx", @(lines[0].move), position,
+                        (CFAbsoluteTimeGetCurrent() - capAuditStart) * 1000.0);
+            capDrawingGeneration.store(request, std::memory_order_release);
             forwarded(lines, r.count);
-            capOurEngineDrawing = NO;
             struct { EngineLine l[3]; } lc2 = {};
             memcpy(lc2.l, lines, sizeof(lc2.l));
             int countCopy2 = r.count;
@@ -7089,9 +7216,8 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
                 if (engineGeneration.load() != request) return;
-                capOurEngineDrawing = YES;
+                capDrawingGeneration.store(request, std::memory_order_release);
                 fwdCopy2(lc2.l, countCopy2);
-                capOurEngineDrawing = NO;
             });
         });
         return;
@@ -7104,10 +7230,10 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
             if (useJB18) {
                 found = CAPExternalJB18Move(position.UTF8String, requestedElo, move);
             } else {
-                found = CAPExternalEngineMove(kStockfish19Path, position.UTF8String,
+                found = CAPExternalEngineMove(NULL, position.UTF8String,
                                               YES, requestedElo, move);
                 if (!found && useTriumviratus)
-                    found = CAPExternalEngineMove(kTriumviratusPath, position.UTF8String,
+                    found = CAPExternalEngineMove(NULL, position.UTF8String,
                                                   NO, requestedElo, move);
             }
         } @catch (NSException *exception) {
@@ -7116,16 +7242,10 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
         dispatch_async(dispatch_get_main_queue(), ^{
             if (engineGeneration.load() != request) return;
             if (!found) {
-                if (capSuppressChessDylib) {
-                    CAPUILog(@"suggest: external engine failed, SF16 suppressed — no arrow");
-                    return;
-                }
-                NSLog(@"[ChessAssistantPro] External engine unavailable; using embedded Stockfish 16");
-                CAPUILog(@"suggest: SF16-FALLBACK (external engine unavailable)");
-                CAPDiscLog(@">>> MOVE DELIVERED BY SF16-FALLBACK (external engine unavailable)");
-                capOurEngineDrawing = YES;
-                originalEngineGo(position.UTF8String, arg1, arg2, arg3, forwarded);
-                capOurEngineDrawing = NO;
+                const char *eName = useJB18 ? "JB18" : useTriumviratus ? "TRIUMVIRATUS" : "SF19";
+                CAPUILog(@"suggest: %s failed, SF16 suppressed — no arrow", eName);
+                CAPAuditLog(@(eName), @"external_engine_failed", nil, position,
+                            (CFAbsoluteTimeGetCurrent() - capAuditStart) * 1000.0);
                 return;
             }
             EngineLine result = {};
@@ -7133,17 +7253,17 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
             const char *eName = useJB18 ? "JB18" : useTriumviratus ? "TRIUMVIRATUS" : "SF19";
             CAPUILog(@"suggest: %s %s", eName, move.c_str());
             CAPDiscLog(@">>> MOVE DELIVERED BY %s: %s", eName, move.c_str());
-            capOurEngineDrawing = YES;
+            CAPAuditLog(@(eName), @(eName), @(move.c_str()), position,
+                        (CFAbsoluteTimeGetCurrent() - capAuditStart) * 1000.0);
+            capDrawingGeneration.store(request, std::memory_order_release);
             forwarded(&result, 1);
-            capOurEngineDrawing = NO;
             EngineLine rCopy = result;
             EngineCallback fwdCopy = [forwarded copy];
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
                 if (engineGeneration.load() != request) return;
-                capOurEngineDrawing = YES;
+                capDrawingGeneration.store(request, std::memory_order_release);
                 fwdCopy(&rCopy, 1);
-                capOurEngineDrawing = NO;
             });
         });
     });
@@ -7656,12 +7776,16 @@ static CGColorRef CAPEngineArrowColor(void) {
 static void CAPSetStrokeColor(CAShapeLayer *layer, SEL selector, CGColorRef color) {
     if (CAPOriginalArrowCaller(__builtin_return_address(0))) {
         if (capSuppressChessDylib) {
-            layer.hidden = NO;
-            layer.opacity = 1.0;
-            originalStrokeColor(layer, selector, CAPEngineArrowColor());
-        } else {
-            originalStrokeColor(layer, selector, color);
+            uint64_t drawGen = capDrawingGeneration.load(std::memory_order_acquire);
+            uint64_t curGen = engineGeneration.load(std::memory_order_acquire);
+            if (drawGen == curGen && drawGen != 0) {
+                layer.hidden = NO;
+                layer.opacity = 1.0;
+                originalStrokeColor(layer, selector, CAPEngineArrowColor());
+            }
+            return;
         }
+        originalStrokeColor(layer, selector, color);
         return;
     }
     originalStrokeColor(layer, selector, color);
@@ -7669,12 +7793,16 @@ static void CAPSetStrokeColor(CAShapeLayer *layer, SEL selector, CGColorRef colo
 static void CAPSetFillColor(CAShapeLayer *layer, SEL selector, CGColorRef color) {
     if (CAPOriginalArrowCaller(__builtin_return_address(0))) {
         if (capSuppressChessDylib) {
-            layer.hidden = NO;
-            layer.opacity = 1.0;
-            originalFillColor(layer, selector, CAPEngineArrowColor());
-        } else {
-            originalFillColor(layer, selector, color);
+            uint64_t drawGen = capDrawingGeneration.load(std::memory_order_acquire);
+            uint64_t curGen = engineGeneration.load(std::memory_order_acquire);
+            if (drawGen == curGen && drawGen != 0) {
+                layer.hidden = NO;
+                layer.opacity = 1.0;
+                originalFillColor(layer, selector, CAPEngineArrowColor());
+            }
+            return;
         }
+        originalFillColor(layer, selector, color);
         return;
     }
     originalFillColor(layer, selector, color);
@@ -7684,6 +7812,7 @@ static void CAPSetFillColor(CAShapeLayer *layer, SEL selector, CGColorRef color)
     @autoreleasepool {
         fprintf(stderr, "[CAP] ChessAssistantPro dylib loaded\n");
         fflush(stderr);
+        CAPResolvePaths();
         HEMutex = new std::recursive_mutex();
         HEStats = new HEMath::Tracker();
         HEPdfStats = new HEPdfDiagnostics();
@@ -7736,7 +7865,11 @@ static void CAPSetFillColor(CAShapeLayer *layer, SEL selector, CGColorRef color)
         CAPHookChessDylibClasses();
         CAPRehookBoardViews();
         CAPHookCHLiveGame();
-        CAPInstallComprehensiveDataFlowBlocking();
+        // Data-flow hooks REMOVED: Capstone disassembly confirms _EngineGo (2 callers
+        // at 0x5c0e4, 0x5c434) and _MaiaGo (1 caller at 0x5d3c4) are the ONLY SF16
+        // evaluation dispatch entry points. No Stockfish::Thread::search caller bypasses
+        // them. The 48 passthrough hooks risked breaking Chess.app's game/VC/board classes.
+        // CAPInstallComprehensiveDataFlowBlocking();
         CAPHookNSTimerCreation();
         // Don't neuter — we need Chess.dylib's pipeline active so EngineGo gets called
         Class shapeForPath = objc_getClass("CAShapeLayer");

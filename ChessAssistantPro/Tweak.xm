@@ -178,10 +178,12 @@ static uintptr_t CAPStockfishLegalMovesHook(uintptr_t a0, uintptr_t a1, uintptr_
 }
 static uintptr_t CAPMaiaLoadHook(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3,
                                   uintptr_t a4, uintptr_t a5, uintptr_t a6, uintptr_t a7) {
+    if (capSuppressChessDylib) return 0;
     return orig_MaiaLoad ? orig_MaiaLoad(a0, a1, a2, a3, a4, a5, a6, a7) : 0;
 }
 static uintptr_t CAPMaiaAvailableHook(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3,
                                         uintptr_t a4, uintptr_t a5, uintptr_t a6, uintptr_t a7) {
+    if (capSuppressChessDylib) return 0;
     return orig_MaiaAvailable ? orig_MaiaAvailable(a0, a1, a2, a3, a4, a5, a6, a7) : 0;
 }
 
@@ -294,6 +296,8 @@ static void CAPHookChessDylibClasses(void) {
     }
 }
 
+static void CAPApplyNeutering(BOOL suppress);
+
 static void CAPEnforceSF16State(void) {
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
     BOOL wantEnabled = [d boolForKey:kSF16MaiaToggleKey];
@@ -302,6 +306,7 @@ static void CAPEnforceSF16State(void) {
     if (capSuppressChessDylib) {
         [d setBool:NO forKey:@"ChessAssist_UseMaia"];
     }
+    CAPApplyNeutering(capSuppressChessDylib);
 }
 
 static int capSF16EnforcerTicks = 0;
@@ -502,7 +507,7 @@ static void CAPRestoreChessDylibClass(int idx) {
     capNeuterMethodCount[idx] = 0;
 }
 
-static void __attribute__((unused)) CAPApplyNeutering(BOOL suppress) {
+static void CAPApplyNeutering(BOOL suppress) {
     for (int i = 0; i < 2; i++) {
         if (suppress && capNeuterMethodCount[i] == 0) {
             CAPNeuterChessDylibClass(i);
@@ -512,19 +517,27 @@ static void __attribute__((unused)) CAPApplyNeutering(BOOL suppress) {
     }
 }
 
-// === Block Chess.dylib's CAShapeLayer setPath: ===
+// === Block Chess.dylib's CAShapeLayer setPath: / setHidden: ===
 static BOOL CAPOriginalArrowCaller(void *caller);
 typedef void (*CAPSetPathIMP)(CAShapeLayer *, SEL, CGPathRef);
 static CAPSetPathIMP originalSetPath = nullptr;
 static void CAPSetPath(CAShapeLayer *layer, SEL selector, CGPathRef path) {
     if (CAPOriginalArrowCaller(__builtin_return_address(0))) {
         if (capSuppressChessDylib) {
-            // SF16 OFF — all arrows are from our engine, show them
             layer.hidden = NO;
+            layer.opacity = 1.0;
         }
-        // Always pass path through — arrows need their geometry
     }
     originalSetPath(layer, selector, path);
+}
+typedef void (*CAPSetHiddenIMP)(CAShapeLayer *, SEL, BOOL);
+static CAPSetHiddenIMP originalSetHidden = nullptr;
+static void CAPSetHidden(CAShapeLayer *layer, SEL selector, BOOL hidden) {
+    if (hidden && capSuppressChessDylib && layer.path &&
+        CAPOriginalArrowCaller(__builtin_return_address(0))) {
+        return;
+    }
+    originalSetHidden(layer, selector, hidden);
 }
 
 // === Comprehensive Chess.dylib data-flow blocking ===
@@ -7013,6 +7026,17 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
         capOurEngineDrawing = YES;
         forwarded(lines, lineCount);
         capOurEngineDrawing = NO;
+        EngineLine linesCopy[2] = {};
+        memcpy(linesCopy, lines, sizeof(linesCopy));
+        int countCopy = lineCount;
+        EngineCallback fwdCopy = [forwarded copy];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (engineGeneration.load() != request) return;
+            capOurEngineDrawing = YES;
+            fwdCopy(linesCopy, countCopy);
+            capOurEngineDrawing = NO;
+        });
         return;
     }
     if (useMaia3) {
@@ -7058,6 +7082,17 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
             capOurEngineDrawing = YES;
             forwarded(lines, r.count);
             capOurEngineDrawing = NO;
+            EngineLine linesCopy2[3] = {};
+            memcpy(linesCopy2, lines, sizeof(linesCopy2));
+            int countCopy2 = r.count;
+            EngineCallback fwdCopy2 = [forwarded copy];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                if (engineGeneration.load() != request) return;
+                capOurEngineDrawing = YES;
+                fwdCopy2(linesCopy2, countCopy2);
+                capOurEngineDrawing = NO;
+            });
         });
         return;
     }
@@ -7101,6 +7136,15 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
             capOurEngineDrawing = YES;
             forwarded(&result, 1);
             capOurEngineDrawing = NO;
+            EngineLine rCopy = result;
+            EngineCallback fwdCopy = [forwarded copy];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                if (engineGeneration.load() != request) return;
+                capOurEngineDrawing = YES;
+                fwdCopy(&rCopy, 1);
+                capOurEngineDrawing = NO;
+            });
         });
     });
 }
@@ -7612,12 +7656,10 @@ static CGColorRef CAPEngineArrowColor(void) {
 static void CAPSetStrokeColor(CAShapeLayer *layer, SEL selector, CGColorRef color) {
     if (CAPOriginalArrowCaller(__builtin_return_address(0))) {
         if (capSuppressChessDylib) {
-            // SF16 OFF — all arrows are from our engine (we intercept every EngineGo call)
-            // Show them with our custom engine color
             layer.hidden = NO;
+            layer.opacity = 1.0;
             originalStrokeColor(layer, selector, CAPEngineArrowColor());
         } else {
-            // SF16 ON — pass through native colors
             originalStrokeColor(layer, selector, color);
         }
         return;
@@ -7627,11 +7669,10 @@ static void CAPSetStrokeColor(CAShapeLayer *layer, SEL selector, CGColorRef colo
 static void CAPSetFillColor(CAShapeLayer *layer, SEL selector, CGColorRef color) {
     if (CAPOriginalArrowCaller(__builtin_return_address(0))) {
         if (capSuppressChessDylib) {
-            // SF16 OFF — all arrows are from our engine
             layer.hidden = NO;
+            layer.opacity = 1.0;
             originalFillColor(layer, selector, CAPEngineArrowColor());
         } else {
-            // SF16 ON — pass through native colors
             originalFillColor(layer, selector, color);
         }
         return;
@@ -7702,6 +7743,8 @@ static void CAPSetFillColor(CAShapeLayer *layer, SEL selector, CGColorRef color)
         if (shapeForPath) {
             MSHookMessageEx(shapeForPath, @selector(setPath:), (IMP)CAPSetPath,
                             (IMP *)&originalSetPath);
+            MSHookMessageEx(shapeForPath, @selector(setHidden:), (IMP)CAPSetHidden,
+                            (IMP *)&originalSetHidden);
         }
         CAPStartSF16Enforcer();
         CAPDumpGameClasses();

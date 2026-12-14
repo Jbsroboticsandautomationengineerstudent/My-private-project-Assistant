@@ -73,6 +73,11 @@ DUMMY
 # Copy entry-point wrapper into the source tree
 cp cap_triumviratus_entry.cpp "$SOURCE_DIR/source/"
 
+# Add dummy main to OBJS so the Makefile's link step succeeds
+# (original main() was renamed to cap_triumviratus_main above)
+grep -q 'cap_dummy_main' "$SOURCE_DIR/source/Makefile" || \
+  echo 'OBJS += cap_dummy_main.o' >> "$SOURCE_DIR/source/Makefile"
+
 make -C "$SOURCE_DIR/source" clean EXE=triumviratus_ios
 make -C "$SOURCE_DIR/source" -j "$(sysctl -n hw.ncpu)" EXE=triumviratus_ios \
   CXX="$CXX" CC="$CC" CXXFLAGS="$CXXFLAGS" CFLAGS="$CFLAGS" LIBS=-lm

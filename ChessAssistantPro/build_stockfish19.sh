@@ -51,6 +51,11 @@ DUMMY
 # Copy our entry-point wrapper into the source tree
 cp cap_sf19_entry.cpp "$SOURCE_DIR/src/"
 
+# Add dummy main to OBJS so the Makefile's link step succeeds
+# (original main() was renamed to cap_sf19_main above)
+grep -q 'cap_dummy_main' "$SOURCE_DIR/src/Makefile" || \
+  echo 'OBJS += cap_dummy_main.o' >> "$SOURCE_DIR/src/Makefile"
+
 # Build all objects with hidden visibility to prevent symbol leakage into Chess.dylib
 make -C "$SOURCE_DIR/src" clean ARCH=armv8 COMP=clang TARGET_KERNEL=iOS
 make -C "$SOURCE_DIR/src" -j "$(sysctl -n hw.ncpu)" all \

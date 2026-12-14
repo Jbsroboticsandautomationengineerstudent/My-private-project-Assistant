@@ -7026,15 +7026,15 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
         capOurEngineDrawing = YES;
         forwarded(lines, lineCount);
         capOurEngineDrawing = NO;
-        EngineLine linesCopy[2] = {};
-        memcpy(linesCopy, lines, sizeof(linesCopy));
+        struct { EngineLine l[2]; } lc = {};
+        memcpy(lc.l, lines, sizeof(lc.l));
         int countCopy = lineCount;
         EngineCallback fwdCopy = [forwarded copy];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             if (engineGeneration.load() != request) return;
             capOurEngineDrawing = YES;
-            fwdCopy(linesCopy, countCopy);
+            fwdCopy(lc.l, countCopy);
             capOurEngineDrawing = NO;
         });
         return;
@@ -7082,15 +7082,15 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
             capOurEngineDrawing = YES;
             forwarded(lines, r.count);
             capOurEngineDrawing = NO;
-            EngineLine linesCopy2[3] = {};
-            memcpy(linesCopy2, lines, sizeof(linesCopy2));
+            struct { EngineLine l[3]; } lc2 = {};
+            memcpy(lc2.l, lines, sizeof(lc2.l));
             int countCopy2 = r.count;
             EngineCallback fwdCopy2 = [forwarded copy];
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
                 if (engineGeneration.load() != request) return;
                 capOurEngineDrawing = YES;
-                fwdCopy2(linesCopy2, countCopy2);
+                fwdCopy2(lc2.l, countCopy2);
                 capOurEngineDrawing = NO;
             });
         });

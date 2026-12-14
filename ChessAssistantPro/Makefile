@@ -42,3 +42,12 @@ after-stage::
 		@executable_path/Frameworks/onnxruntime.framework/onnxruntime \
 		$(THEOS_STAGING_DIR)/Library/MobileSubstrate/DynamicLibraries/ChessAssistantPro.dylib
 	@echo "Rewritten ORT load path to @executable_path/Frameworks/"
+	@mkdir -p "layout/Library/Application Support/ChessAssistantPro"
+	@for f in jb18_openings.json jb18_masterbook.json jb18_instinct.json jb18_weights.json; do \
+		if [ -f "../JerichBrylle18/$$f" ]; then \
+			cp "../JerichBrylle18/$$f" "layout/Library/Application Support/ChessAssistantPro/$$f"; \
+			echo "Bundled $$f"; \
+		else \
+			echo "WARNING: JerichBrylle18/$$f not found"; \
+		fi; \
+	done

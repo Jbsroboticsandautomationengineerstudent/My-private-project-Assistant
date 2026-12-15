@@ -31,7 +31,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/theos
-          key: theos-linux-ios-v6
+          key: theos-linux-ios-v7
 
       - name: Setup Theos + iOS toolchain + SDK
         if: steps.cache-theos.outputs.cache-hit != 'true'
@@ -59,16 +59,18 @@ jobs:
           TOOLCHAIN_URL=$(curl -fsSL https://api.github.com/repos/kabiroberai/swift-toolchain-linux/releases/latest \
             | jq -r '[.assets[] | select(.name | test("ubuntu.*\\.tar\\.(xz|zst)$")) | select(.name | test("aarch64") | not)] | sort_by(.name) | last | .browser_download_url')
           echo "   Toolchain URL: $TOOLCHAIN_URL"
-          mkdir -p "$THEOS/toolchain/linux/iphone"
           # Tarball layout: <top>/iphone/bin/… and <top>/host/bin/…
-          # We want only the iphone/ subtree, stripped to bin/… lib/… etc.
+          # Extract to temp dir, then move only the iphone/ subtree.
+          TC_TMP=$(mktemp -d)
           if [[ "$TOOLCHAIN_URL" == *.zst ]]; then
-            curl -fsSL "$TOOLCHAIN_URL" | zstd -d | tar xf - -C "$THEOS/toolchain/linux/iphone" \
-              --strip-components=2 --wildcards '*/iphone/*'
+            curl -fsSL "$TOOLCHAIN_URL" | zstd -d | tar xf - -C "$TC_TMP" --strip-components=1
           else
-            curl -fsSL "$TOOLCHAIN_URL" | tar xJf - -C "$THEOS/toolchain/linux/iphone" \
-              --strip-components=2 --wildcards '*/iphone/*'
+            curl -fsSL "$TOOLCHAIN_URL" | tar xJf - -C "$TC_TMP" --strip-components=1
           fi
+          echo "   Tarball top-level contents: $(ls "$TC_TMP")"
+          mkdir -p "$THEOS/toolchain/linux/iphone"
+          cp -a "$TC_TMP/iphone/"* "$THEOS/toolchain/linux/iphone/"
+          rm -rf "$TC_TMP"
 
           # 4. Install ldid for code signing
           echo "==> Installing ldid..."
@@ -100,6 +102,21 @@ jobs:
           $FOUND_TOOLCHAIN || { echo "FAIL: No clang++ in toolchain"; find "$THEOS/toolchain" -name 'clang*' 2>/dev/null; exit 1; }
 
           echo "==> Theos setup complete"
+
+      - name: Verify Theos toolchain layout
+        run: |
+          echo "==> SDK:"
+          ls -d "$THEOS"/sdks/iPhoneOS*.sdk
+          echo "==> Toolchain bin directory:"
+          ls "$THEOS/toolchain/linux/iphone/bin/" | head -30
+          echo "==> clang++ check:"
+          "$THEOS/toolchain/linux/iphone/bin/clang++" --version 2>&1 | head -3 || echo "clang++ not executable"
+          echo "==> ld check:"
+          ls -la "$THEOS/toolchain/linux/iphone/bin/ld"* 2>/dev/null || echo "no ld found"
+          echo "==> ar check:"
+          ls -la "$THEOS/toolchain/linux/iphone/bin/ar"* 2>/dev/null || echo "no ar found"
+          echo "==> ldid check:"
+          "$THEOS/bin/ldid" 2>&1 | head -1 || echo "ldid not found/executable"
 
       - name: Cache engine sources and networks
         uses: actions/cache@v4

@@ -124,7 +124,7 @@ done < <(find "$SRCDIR" -maxdepth 1 -name '*.c' -print0)
 if [[ -d "$SRCDIR/fathom" ]]; then
   while IFS= read -r -d '' f; do
     CS+=("$f")
-  done < <(find "$SRCDIR/fathom" -name '*.c' -print0)
+  done < <(find "$SRCDIR/fathom" -name '*.c' ! -name 'tbchess.c' -print0)
 fi
 
 echo "Compiling ${#CPPS[@]} C++ and ${#CS[@]} C Triumviratus source files (${NPROC} parallel)..."

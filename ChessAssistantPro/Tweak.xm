@@ -65,6 +65,7 @@ static NSString *capLastOutgoingMove = nil;
 
 static BOOL capSuppressChessDylib = YES;
 static std::atomic<uint64_t> capDrawingGeneration{0};
+static std::atomic<uint64_t> engineGeneration{0};
 
 static NSString *CAPEngineNameForGodVal(NSInteger godVal) {
     switch (godVal) {
@@ -1944,7 +1945,6 @@ static BOOL CAPExternalEngineMove(const char *path, const char *fen,
                                   BOOL stockfish19, int requestedElo,
                                   std::string &bestMove);
 static BOOL CAPExternalJB18Move(const char *fen, int elo, std::string &bestMove);
-static std::atomic<uint64_t> engineGeneration{0};
 static int CAPRequestedStockfishElo(void);
 
 static void CAPMaiaGo(const char *fen, uintptr_t selfElo, uintptr_t oppoElo,
@@ -5194,8 +5194,8 @@ static void *CAPEngineThreadEntry(void *arg) {
 // ensuring no two engine threads fight over STDIN_FILENO/STDOUT_FILENO.
 static pthread_mutex_t capEngineMtx = PTHREAD_MUTEX_INITIALIZER;
 
-enum CAPActiveEngine { kEngineNone, kEngineSF19, kEngineTriumviratus, kEngineJB18 };
-static CAPActiveEngine capActiveEngine = kEngineNone;
+typedef enum { kInProcEngineNone = 0, kInProcEngineSF19, kInProcEngineTriumviratus, kInProcEngineJB18 } CAPInProcEngineType;
+static CAPInProcEngineType capActiveEngine = kInProcEngineNone;
 static pthread_t capActiveThread = 0;
 static int capActiveWriteFd = -1;
 static int capActiveReadFd = -1;
@@ -5214,7 +5214,7 @@ static void CAPStopActiveInProcessEngine(void) {
             capActiveReadFd = -1;
         }
         capActiveThread = 0;
-        capActiveEngine = kEngineNone;
+        capActiveEngine = kInProcEngineNone;
     }
     pthread_mutex_unlock(&capEngineMtx);
 }
@@ -5228,7 +5228,7 @@ static BOOL CAPExternalEngineMove(const char *path, const char *fen,
     static std::string humanLastFen, humanLastMove;
     static int humanLastPly = -1, humanLastElo = -1;
 
-    CAPActiveEngine wanted = stockfish19 ? kEngineSF19 : kEngineTriumviratus;
+    CAPInProcEngineType wanted = stockfish19 ? kInProcEngineSF19 : kInProcEngineTriumviratus;
     BOOL reused = (capActiveThread != 0 && capActiveEngine == wanted);
     int writeFd = -1, readFd = -1;
 
@@ -5259,7 +5259,7 @@ static BOOL CAPExternalEngineMove(const char *path, const char *fen,
         capActiveThread = thread;
         capActiveWriteFd = writeFd;
         capActiveReadFd = readFd;
-        capActiveEngine = wanted;
+        capActiveEngine = wanted;  // CAPInProcEngineType
         pthread_mutex_unlock(&capEngineMtx);
     }
     BOOL success = NO;
@@ -6481,7 +6481,7 @@ static BOOL CAPExternalJB18Move(const char *fen, int elo, std::string &bestMove)
     // JB-18 uses in-process SF19 with MultiPV to get scored moves
     static BOOL jb18Ready = NO;
 
-    BOOL reused = (capActiveThread != 0 && capActiveEngine == kEngineJB18);
+    BOOL reused = (capActiveThread != 0 && capActiveEngine == kInProcEngineJB18);
     int jb18WriteFd = -1, jb18ReadFd = -1;
     if (reused) {
         jb18WriteFd = capActiveWriteFd;
@@ -6506,11 +6506,14 @@ static BOOL CAPExternalJB18Move(const char *fen, int elo, std::string &bestMove)
         capActiveThread = thread;
         capActiveWriteFd = jb18WriteFd;
         capActiveReadFd = jb18ReadFd;
-        capActiveEngine = kEngineJB18;
+        capActiveEngine = kInProcEngineJB18;
         pthread_mutex_unlock(&capEngineMtx);
         jb18Ready = NO;
         NSLog(@"[JB-18] Started in-process SF19 for MultiPV");
     }
+
+    BOOL jb18success = NO;
+    std::vector<std::pair<std::string, int>> scoredMoves;
 
     CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + 5.0;
     if (!jb18Ready) {
@@ -6535,8 +6538,6 @@ static BOOL CAPExternalJB18Move(const char *fen, int elo, std::string &bestMove)
         if (!CAPWrite(jb18WriteFd, goBuf)) goto jb18fail;
     }
 
-    BOOL jb18success = NO;
-    std::vector<std::pair<std::string, int>> scoredMoves;
     {
         std::string line;
         deadline = CFAbsoluteTimeGetCurrent() + 8.0;
@@ -6890,10 +6891,10 @@ static void CAPMaia3TokenizeFEN(const char *fen, BOOL blackToMove, float tokens[
     static int pieceMap[128] = {0};
     static BOOL pieceMapInit = NO;
     if (!pieceMapInit) {
-        pieceMap['P'] = 1;  pieceMap['N'] = 2;  pieceMap['B'] = 3;
-        pieceMap['R'] = 4;  pieceMap['Q'] = 5;  pieceMap['K'] = 6;
-        pieceMap['p'] = 7;  pieceMap['n'] = 8;  pieceMap['b'] = 9;
-        pieceMap['r'] = 10; pieceMap['q'] = 11; pieceMap['k'] = 12;
+        pieceMap[(unsigned char)'P'] = 1;  pieceMap[(unsigned char)'N'] = 2;  pieceMap[(unsigned char)'B'] = 3;
+        pieceMap[(unsigned char)'R'] = 4;  pieceMap[(unsigned char)'Q'] = 5;  pieceMap[(unsigned char)'K'] = 6;
+        pieceMap[(unsigned char)'p'] = 7;  pieceMap[(unsigned char)'n'] = 8;  pieceMap[(unsigned char)'b'] = 9;
+        pieceMap[(unsigned char)'r'] = 10; pieceMap[(unsigned char)'q'] = 11; pieceMap[(unsigned char)'k'] = 12;
         pieceMapInit = YES;
     }
     int board[64] = {};

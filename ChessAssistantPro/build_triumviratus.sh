@@ -11,9 +11,22 @@ CACHE_DIR=.asset-cache/triumviratus
 LIB_DIR=.asset-cache/lib
 mkdir -p "$CACHE_DIR" "$LIB_DIR" .build-sources
 
-if [[ ! -f "$CACHE_DIR/$NET_NAME" ]] || ! printf '%s  %s\n' "$NET_SHA256" "$CACHE_DIR/$NET_NAME" | shasum -a 256 -c - >/dev/null 2>&1; then
+# shasum may not exist on Linux; fall back to sha256sum
+sha_verify() {
+  if command -v shasum >/dev/null 2>&1; then
+    printf '%s  %s\n' "$1" "$2" | shasum -a 256 -c - >/dev/null 2>&1
+  else
+    printf '%s  %s\n' "$1" "$2" | sha256sum -c - >/dev/null 2>&1
+  fi
+}
+
+if [[ ! -f "$CACHE_DIR/$NET_NAME" ]] || ! sha_verify "$NET_SHA256" "$CACHE_DIR/$NET_NAME"; then
   curl --fail --location --retry 3 --output "$CACHE_DIR/$NET_NAME.tmp" "$NET_URL"
-  printf '%s  %s\n' "$NET_SHA256" "$CACHE_DIR/$NET_NAME.tmp" | shasum -a 256 -c -
+  if command -v shasum >/dev/null 2>&1; then
+    printf '%s  %s\n' "$NET_SHA256" "$CACHE_DIR/$NET_NAME.tmp" | shasum -a 256 -c -
+  else
+    printf '%s  %s\n' "$NET_SHA256" "$CACHE_DIR/$NET_NAME.tmp" | sha256sum -c -
+  fi
   mv "$CACHE_DIR/$NET_NAME.tmp" "$CACHE_DIR/$NET_NAME"
 fi
 
@@ -55,16 +68,36 @@ if [[ -f "$LIB_DIR/cap_triumviratus_merged.o" ]]; then
   exit 0
 fi
 
-SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-CXX=$(xcrun --sdk iphoneos --find clang++)
-CC=$(xcrun --sdk iphoneos --find clang)
-AR=$(xcrun --find ar)
-TARGET_FLAGS="-target arm64-apple-ios17.0 -isysroot $SDK"
+# Detect platform and set toolchain paths
+OS=$(uname -s)
+if [[ "$OS" == "Linux" ]]; then
+  TOOLCHAIN="${THEOS:?THEOS not set}/toolchain/linux/iphone/bin"
+  SDK="${THEOS}/sdks/iPhoneOS16.5.sdk"
+  CXX="$TOOLCHAIN/clang++"
+  CC="$TOOLCHAIN/clang"
+  AR="$TOOLCHAIN/arm64-apple-darwin14-ar"
+  LD="$TOOLCHAIN/arm64-apple-darwin14-ld"
+  NM="$TOOLCHAIN/arm64-apple-darwin14-nm"
+  TARGET_FLAGS="-target arm64-apple-ios15.0 -isysroot $SDK"
+  NPROC=$(nproc)
+  SED_INPLACE=(sed -i)
+else
+  SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+  CXX=$(xcrun --sdk iphoneos --find clang++)
+  CC=$(xcrun --sdk iphoneos --find clang)
+  AR=$(xcrun --find ar)
+  LD=$(xcrun --sdk iphoneos --find ld)
+  NM=$(xcrun --find nm)
+  TARGET_FLAGS="-target arm64-apple-ios17.0 -isysroot $SDK"
+  NPROC=$(sysctl -n hw.ncpu)
+  SED_INPLACE=(sed -i '')
+fi
+
 CXXFLAGS="-std=c++17 -O3 -DNDEBUG -DNNUE_EMBEDDING_OFF -DTRIUMV_C2 -DTRIUMV5_THREATS_INCR -DUSE_POPCNT -DUSE_NEON=8 $TARGET_FLAGS -pthread -fno-lto -fvisibility=hidden -fvisibility-inlines-hidden"
 CFLAGS="-O3 $TARGET_FLAGS -pthread -fno-lto -fvisibility=hidden"
 
 # Rename main() to avoid symbol collision with the app
-sed -i '' 's/^int main(int argc/int cap_triumviratus_main(int argc/' "$SOURCE_DIR/source/main.cpp"
+"${SED_INPLACE[@]}" 's/^int main(int argc/int cap_triumviratus_main(int argc/' "$SOURCE_DIR/source/main.cpp"
 
 # Copy entry-point wrapper into the source tree
 cp cap_triumviratus_entry.cpp "$SOURCE_DIR/source/"
@@ -77,19 +110,17 @@ while IFS= read -r -d '' f; do
   CPPS+=("$f")
 done < <(find "$SRCDIR" -maxdepth 1 -name '*.cpp' ! -name 'cap_dummy_main.cpp' -print0)
 
-# Also compile any .c files (e.g., fathom tbprobe)
 CS=()
 while IFS= read -r -d '' f; do
   CS+=("$f")
 done < <(find "$SRCDIR" -maxdepth 1 -name '*.c' -print0)
-# Check fathom subdirectory too
 if [[ -d "$SRCDIR/fathom" ]]; then
   while IFS= read -r -d '' f; do
     CS+=("$f")
   done < <(find "$SRCDIR/fathom" -name '*.c' -print0)
 fi
 
-echo "Compiling ${#CPPS[@]} C++ and ${#CS[@]} C Triumviratus source files..."
+echo "Compiling ${#CPPS[@]} C++ and ${#CS[@]} C Triumviratus source files (${NPROC} parallel)..."
 for f in "${CPPS[@]}"; do
   base=$(basename "$f" .cpp)
   $CXX $CXXFLAGS -I"$SRCDIR" -I"$SRCDIR/fathom" -c "$f" -o "$SRCDIR/$base.o" &
@@ -106,7 +137,6 @@ find "$SRCDIR" -name '*.o' ! -name 'cap_dummy_main.o' -print0 \
   | xargs -0 $AR rcs "$LIB_DIR/libcap_triumviratus_raw.a"
 
 # Merge into a single relocatable .o with all internal symbols localized.
-LD=$(xcrun --sdk iphoneos --find ld)
 $LD -r -arch arm64 -o "$LIB_DIR/cap_triumviratus_merged.o" \
   -all_load "$LIB_DIR/libcap_triumviratus_raw.a" \
   -exported_symbol _cap_triumviratus_run \
@@ -114,7 +144,7 @@ $LD -r -arch arm64 -o "$LIB_DIR/cap_triumviratus_merged.o" \
 rm -f "$LIB_DIR/libcap_triumviratus_raw.a"
 
 # Assert only intended symbols are externally visible
-LEAKED=$(nm -gU "$LIB_DIR/cap_triumviratus_merged.o" | grep -v -E '_cap_triumviratus_(run|main)' || true)
+LEAKED=$($NM -gU "$LIB_DIR/cap_triumviratus_merged.o" | grep -v -E '_cap_triumviratus_(run|main)' || true)
 if [[ -n "$LEAKED" ]]; then
   echo "ERROR: Leaked symbols in cap_triumviratus_merged.o:" >&2
   echo "$LEAKED" >&2

@@ -11,15 +11,50 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
+    env:
+      THEOS: ${{ github.workspace }}/theos
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
           submodules: recursive
 
-      - name: Setup Theos
-        uses: Randomblock1/theos-action@v1
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential fakeroot git perl python3 \
+            unzip curl dpkg-dev clang lld llvm libtinfo5 2>/dev/null || \
+          sudo apt-get install -y -qq build-essential fakeroot git perl python3 \
+            unzip curl dpkg-dev clang lld llvm
+
+      - name: Cache Theos + toolchain + SDK
+        id: cache-theos
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/theos
+          key: theos-linux-ios-v3
+
+      - name: Setup Theos + iOS toolchain + SDK
+        if: steps.cache-theos.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          # Clone Theos
+          git clone --recursive https://github.com/theos/theos.git "$THEOS"
+
+          # Install Linux iOS toolchain
+          TOOLCHAIN_URL="https://github.com/theos/toolchain/releases/latest/download/linux-ios-arm64e-clang-toolchain.tar.zst"
+          mkdir -p "$THEOS/toolchain/linux/iphone"
+          curl -fsSL "$TOOLCHAIN_URL" | tar --use-compress-program=unzstd -xf - -C "$THEOS/toolchain/linux/iphone" --strip-components=1 2>/dev/null || {
+            # Fallback: try .xz format
+            TOOLCHAIN_URL="https://github.com/theos/toolchain/releases/latest/download/linux-ios-arm64e-clang-toolchain.tar.xz"
+            curl -fsSL "$TOOLCHAIN_URL" | tar xJf - -C "$THEOS/toolchain/linux/iphone" --strip-components=1
+          }
+
+          # Install patched iPhoneOS SDK
+          SDK_URL="https://github.com/theos/sdks/releases/latest/download/iPhoneOS16.5.sdk.tar.xz"
+          mkdir -p "$THEOS/sdks"
+          curl -fsSL "$SDK_URL" | tar xJf - -C "$THEOS/sdks"
 
       - name: Cache engine sources and networks
         uses: actions/cache@v4
@@ -27,9 +62,9 @@ jobs:
           path: |
             ChessAssistantPro/.asset-cache
             ChessAssistantPro/.build-sources
-          key: assets-v2-${{ hashFiles('ChessAssistantPro/prepare_assets.py', 'ChessAssistantPro/build_stockfish19.sh', 'ChessAssistantPro/build_triumviratus.sh') }}
+          key: assets-v3-${{ hashFiles('ChessAssistantPro/prepare_assets.py', 'ChessAssistantPro/build_stockfish19.sh', 'ChessAssistantPro/build_triumviratus.sh') }}
           restore-keys: |
-            assets-v2-
+            assets-v3-
 
       - name: Build package
         working-directory: ./ChessAssistantPro

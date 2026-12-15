@@ -40,9 +40,16 @@ before-all::
 # @rpath to @executable_path/Frameworks/ so it resolves inside the app
 # bundle when sideloaded (no jailbreak runtime paths).
 after-stage::
-	@install_name_tool -change @rpath/onnxruntime.framework/onnxruntime \
-		@executable_path/Frameworks/onnxruntime.framework/onnxruntime \
-		$(THEOS_STAGING_DIR)/Library/MobileSubstrate/DynamicLibraries/ChessAssistantPro.dylib
+	@if [ "$$(uname -s)" = "Linux" ]; then \
+		$(THEOS)/toolchain/linux/iphone/bin/arm64-apple-darwin14-install_name_tool \
+			-change @rpath/onnxruntime.framework/onnxruntime \
+			@executable_path/Frameworks/onnxruntime.framework/onnxruntime \
+			$(THEOS_STAGING_DIR)/Library/MobileSubstrate/DynamicLibraries/ChessAssistantPro.dylib; \
+	else \
+		install_name_tool -change @rpath/onnxruntime.framework/onnxruntime \
+			@executable_path/Frameworks/onnxruntime.framework/onnxruntime \
+			$(THEOS_STAGING_DIR)/Library/MobileSubstrate/DynamicLibraries/ChessAssistantPro.dylib; \
+	fi
 	@echo "Rewritten ORT load path to @executable_path/Frameworks/"
 	@mkdir -p "layout/Library/Application Support/ChessAssistantPro"
 	@for f in jb18_openings.json jb18_masterbook.json jb18_instinct.json jb18_weights.json; do \

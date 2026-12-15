@@ -9,8 +9,17 @@ NET_NAME=nn-1a298aa575a0.nnue
 NET_URL="https://tests.stockfishchess.org/api/nn/$NET_NAME"
 mkdir -p "$CACHE_DIR" "$LIB_DIR" .build-sources
 
+# shasum may not exist on Linux; fall back to sha256sum
+sha_cmd() {
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | cut -c 1-12
+  else
+    sha256sum "$1" | cut -c 1-12
+  fi
+}
+
 verify_net() {
-  [[ -f "$1" ]] && [[ "$(shasum -a 256 "$1" | cut -c 1-12)" == 1a298aa575a0 ]]
+  [[ -f "$1" ]] && [[ "$(sha_cmd "$1")" == 1a298aa575a0 ]]
 }
 
 if ! verify_net "$CACHE_DIR/$NET_NAME"; then
@@ -36,30 +45,45 @@ if [[ -f "$LIB_DIR/cap_sf19_merged.o" ]]; then
   exit 0
 fi
 
-SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-CXX=$(xcrun --sdk iphoneos --find clang++)
-AR=$(xcrun --find ar)
-TARGET_FLAGS="-target arm64-apple-ios17.0 -isysroot $SDK"
+# Detect platform and set toolchain paths
+OS=$(uname -s)
+if [[ "$OS" == "Linux" ]]; then
+  TOOLCHAIN="${THEOS:?THEOS not set}/toolchain/linux/iphone/bin"
+  SDK="${THEOS}/sdks/iPhoneOS16.5.sdk"
+  CXX="$TOOLCHAIN/clang++"
+  AR="$TOOLCHAIN/arm64-apple-darwin14-ar"
+  LD="$TOOLCHAIN/arm64-apple-darwin14-ld"
+  NM="$TOOLCHAIN/arm64-apple-darwin14-nm"
+  TARGET_FLAGS="-target arm64-apple-ios15.0 -isysroot $SDK"
+  NPROC=$(nproc)
+  SED_INPLACE=(sed -i)
+else
+  SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+  CXX=$(xcrun --sdk iphoneos --find clang++)
+  AR=$(xcrun --find ar)
+  LD=$(xcrun --sdk iphoneos --find ld)
+  NM=$(xcrun --find nm)
+  TARGET_FLAGS="-target arm64-apple-ios17.0 -isysroot $SDK"
+  NPROC=$(sysctl -n hw.ncpu)
+  SED_INPLACE=(sed -i '')
+fi
 
 # Rename main() so it can coexist in a dylib without symbol collision
-sed -i '' 's/^int main(int argc/int cap_sf19_main(int argc/' "$SOURCE_DIR/src/main.cpp"
+"${SED_INPLACE[@]}" 's/^int main(int argc/int cap_sf19_main(int argc/' "$SOURCE_DIR/src/main.cpp"
 
 # Copy our entry-point wrapper into the source tree
 cp cap_sf19_entry.cpp "$SOURCE_DIR/src/"
 
 # Compile all .cpp files directly to .o — NO standalone executable link, NO LTO.
-# The Makefile's `all` target tries to link an executable which fails without main().
-# Instead, compile each source file individually with -c.
 SRCDIR="$SOURCE_DIR/src"
 CXXFLAGS="-std=c++17 -O3 -DNDEBUG -fPIE -fno-lto -fvisibility=hidden -fvisibility-inlines-hidden $TARGET_FLAGS -I$SRCDIR"
 
-# Get list of .cpp files from the Makefile's SRCS, or enumerate them
 CPPS=()
 while IFS= read -r -d '' f; do
   CPPS+=("$f")
 done < <(find "$SRCDIR" -maxdepth 1 -name '*.cpp' ! -name 'cap_dummy_main.cpp' -print0)
 
-echo "Compiling ${#CPPS[@]} Stockfish 19 source files..."
+echo "Compiling ${#CPPS[@]} Stockfish 19 source files (${NPROC} parallel)..."
 for f in "${CPPS[@]}"; do
   base=$(basename "$f" .cpp)
   $CXX $CXXFLAGS -c "$f" -o "$SRCDIR/$base.o" &
@@ -71,8 +95,6 @@ find "$SRCDIR" -maxdepth 1 -name '*.o' ! -name 'cap_dummy_main.o' -print0 \
   | xargs -0 $AR rcs "$LIB_DIR/libcap_sf19_raw.a"
 
 # Merge into a single relocatable .o with all internal symbols localized.
-# This prevents symbol collisions with Triumviratus (another Stockfish fork).
-LD=$(xcrun --sdk iphoneos --find ld)
 $LD -r -arch arm64 -o "$LIB_DIR/cap_sf19_merged.o" \
   -all_load "$LIB_DIR/libcap_sf19_raw.a" \
   -exported_symbol _cap_sf19_run \
@@ -80,7 +102,7 @@ $LD -r -arch arm64 -o "$LIB_DIR/cap_sf19_merged.o" \
 rm -f "$LIB_DIR/libcap_sf19_raw.a"
 
 # Assert only intended symbols are externally visible
-LEAKED=$(nm -gU "$LIB_DIR/cap_sf19_merged.o" | grep -v -E '_cap_sf19_(run|main)' || true)
+LEAKED=$($NM -gU "$LIB_DIR/cap_sf19_merged.o" | grep -v -E '_cap_sf19_(run|main)' || true)
 if [[ -n "$LEAKED" ]]; then
   echo "ERROR: Leaked symbols in cap_sf19_merged.o:" >&2
   echo "$LEAKED" >&2

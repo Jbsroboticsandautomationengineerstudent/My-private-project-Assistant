@@ -43,32 +43,31 @@ TARGET_FLAGS="-target arm64-apple-ios17.0 -isysroot $SDK"
 
 # Rename main() so it can coexist in a dylib without symbol collision
 sed -i '' 's/^int main(int argc/int cap_sf19_main(int argc/' "$SOURCE_DIR/src/main.cpp"
-# Provide a dummy main for the Makefile's link step (validates compilation)
-cat > "$SOURCE_DIR/src/cap_dummy_main.cpp" << 'DUMMY'
-int main(int, char*[]) { return 0; }
-DUMMY
 
 # Copy our entry-point wrapper into the source tree
 cp cap_sf19_entry.cpp "$SOURCE_DIR/src/"
 
-# Add dummy main to OBJS so the Makefile's link step succeeds
-# (original main() was renamed to cap_sf19_main above)
-grep -q 'cap_dummy_main' "$SOURCE_DIR/src/Makefile" || \
-  echo 'OBJS += cap_dummy_main.o' >> "$SOURCE_DIR/src/Makefile"
+# Compile all .cpp files directly to .o — NO standalone executable link, NO LTO.
+# The Makefile's `all` target tries to link an executable which fails without main().
+# Instead, compile each source file individually with -c.
+SRCDIR="$SOURCE_DIR/src"
+CXXFLAGS="-std=c++17 -O3 -DNDEBUG -fPIE -fno-lto -fvisibility=hidden -fvisibility-inlines-hidden $TARGET_FLAGS -I$SRCDIR"
 
-# Build all objects with hidden visibility to prevent symbol leakage into Chess.dylib
-make -C "$SOURCE_DIR/src" clean ARCH=armv8 COMP=clang TARGET_KERNEL=iOS
-make -C "$SOURCE_DIR/src" -j "$(sysctl -n hw.ncpu)" all \
-  ARCH=armv8 COMP=clang TARGET_KERNEL=iOS COMPCXX="$CXX" optimize=no \
-  EXTRACXXFLAGS="$TARGET_FLAGS -O3 -DNDEBUG -fPIE -fvisibility=hidden -fvisibility-inlines-hidden" \
-  LDFLAGS="$TARGET_FLAGS"
+# Get list of .cpp files from the Makefile's SRCS, or enumerate them
+CPPS=()
+while IFS= read -r -d '' f; do
+  CPPS+=("$f")
+done < <(find "$SRCDIR" -maxdepth 1 -name '*.cpp' ! -name 'cap_dummy_main.cpp' -print0)
 
-# Compile our entry point and dummy main (the Makefile already compiled the rest)
-$CXX -std=c++17 $TARGET_FLAGS -O3 -DNDEBUG -fvisibility=hidden -fvisibility-inlines-hidden \
-  -c "$SOURCE_DIR/src/cap_sf19_entry.cpp" -o "$SOURCE_DIR/src/cap_sf19_entry.o"
+echo "Compiling ${#CPPS[@]} Stockfish 19 source files..."
+for f in "${CPPS[@]}"; do
+  base=$(basename "$f" .cpp)
+  $CXX $CXXFLAGS -c "$f" -o "$SRCDIR/$base.o" &
+done
+wait
 
-# Archive all .o files (except cap_dummy_main.o) into a raw static library
-find "$SOURCE_DIR/src" -name '*.o' ! -name 'cap_dummy_main.o' -print0 \
+# Archive all .o files into a raw static library
+find "$SRCDIR" -maxdepth 1 -name '*.o' ! -name 'cap_dummy_main.o' -print0 \
   | xargs -0 $AR rcs "$LIB_DIR/libcap_sf19_raw.a"
 
 # Merge into a single relocatable .o with all internal symbols localized.
@@ -79,6 +78,15 @@ $LD -r -arch arm64 -o "$LIB_DIR/cap_sf19_merged.o" \
   -exported_symbol _cap_sf19_run \
   -exported_symbol _cap_sf19_main
 rm -f "$LIB_DIR/libcap_sf19_raw.a"
+
+# Assert only intended symbols are externally visible
+LEAKED=$(nm -gU "$LIB_DIR/cap_sf19_merged.o" | grep -v -E '_cap_sf19_(run|main)' || true)
+if [[ -n "$LEAKED" ]]; then
+  echo "ERROR: Leaked symbols in cap_sf19_merged.o:" >&2
+  echo "$LEAKED" >&2
+  exit 1
+fi
+echo "Symbol check passed — only _cap_sf19_run and _cap_sf19_main exported"
 
 echo "Built cap_sf19_merged.o ($(du -h "$LIB_DIR/cap_sf19_merged.o" | cut -f1))"
 file "$LIB_DIR/cap_sf19_merged.o"

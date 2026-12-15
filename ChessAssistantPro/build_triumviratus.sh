@@ -60,34 +60,49 @@ CXX=$(xcrun --sdk iphoneos --find clang++)
 CC=$(xcrun --sdk iphoneos --find clang)
 AR=$(xcrun --find ar)
 TARGET_FLAGS="-target arm64-apple-ios17.0 -isysroot $SDK"
-CXXFLAGS="-std=c++17 -O3 -DNDEBUG -DNNUE_EMBEDDING_OFF -DTRIUMV_C2 -DTRIUMV5_THREATS_INCR -DUSE_POPCNT -DUSE_NEON=8 $TARGET_FLAGS -pthread -I. -Ifathom -fvisibility=hidden -fvisibility-inlines-hidden"
-CFLAGS="-O3 $TARGET_FLAGS -pthread -I. -Ifathom -fvisibility=hidden"
+CXXFLAGS="-std=c++17 -O3 -DNDEBUG -DNNUE_EMBEDDING_OFF -DTRIUMV_C2 -DTRIUMV5_THREATS_INCR -DUSE_POPCNT -DUSE_NEON=8 $TARGET_FLAGS -pthread -fno-lto -fvisibility=hidden -fvisibility-inlines-hidden"
+CFLAGS="-O3 $TARGET_FLAGS -pthread -fno-lto -fvisibility=hidden"
 
 # Rename main() to avoid symbol collision with the app
 sed -i '' 's/^int main(int argc/int cap_triumviratus_main(int argc/' "$SOURCE_DIR/source/main.cpp"
-# Dummy main for the Makefile link step (validates compilation)
-cat > "$SOURCE_DIR/source/cap_dummy_main.cpp" << 'DUMMY'
-int main(int, char*[]) { return 0; }
-DUMMY
 
 # Copy entry-point wrapper into the source tree
 cp cap_triumviratus_entry.cpp "$SOURCE_DIR/source/"
 
-# Add dummy main to OBJS so the Makefile's link step succeeds
-# (original main() was renamed to cap_triumviratus_main above)
-grep -q 'cap_dummy_main' "$SOURCE_DIR/source/Makefile" || \
-  echo 'OBJS += cap_dummy_main.o' >> "$SOURCE_DIR/source/Makefile"
+# Compile all .cpp files directly to .o — NO standalone executable link, NO LTO.
+SRCDIR="$SOURCE_DIR/source"
 
-make -C "$SOURCE_DIR/source" clean EXE=triumviratus_ios
-make -C "$SOURCE_DIR/source" -j "$(sysctl -n hw.ncpu)" EXE=triumviratus_ios \
-  CXX="$CXX" CC="$CC" CXXFLAGS="$CXXFLAGS" CFLAGS="$CFLAGS" LIBS=-lm
+CPPS=()
+while IFS= read -r -d '' f; do
+  CPPS+=("$f")
+done < <(find "$SRCDIR" -maxdepth 1 -name '*.cpp' ! -name 'cap_dummy_main.cpp' -print0)
 
-# Compile our entry point
-$CXX -std=c++17 $TARGET_FLAGS -O3 -DNDEBUG -fvisibility=hidden -fvisibility-inlines-hidden \
-  -c "$SOURCE_DIR/source/cap_triumviratus_entry.cpp" -o "$SOURCE_DIR/source/cap_triumviratus_entry.o"
+# Also compile any .c files (e.g., fathom tbprobe)
+CS=()
+while IFS= read -r -d '' f; do
+  CS+=("$f")
+done < <(find "$SRCDIR" -maxdepth 1 -name '*.c' -print0)
+# Check fathom subdirectory too
+if [[ -d "$SRCDIR/fathom" ]]; then
+  while IFS= read -r -d '' f; do
+    CS+=("$f")
+  done < <(find "$SRCDIR/fathom" -name '*.c' -print0)
+fi
+
+echo "Compiling ${#CPPS[@]} C++ and ${#CS[@]} C Triumviratus source files..."
+for f in "${CPPS[@]}"; do
+  base=$(basename "$f" .cpp)
+  $CXX $CXXFLAGS -I"$SRCDIR" -I"$SRCDIR/fathom" -c "$f" -o "$SRCDIR/$base.o" &
+done
+for f in "${CS[@]}"; do
+  base=$(basename "$f" .c)
+  dir=$(dirname "$f")
+  $CC $CFLAGS -I"$SRCDIR" -I"$SRCDIR/fathom" -c "$f" -o "$dir/$base.o" &
+done
+wait
 
 # Archive all .o files except the dummy main
-find "$SOURCE_DIR/source" -name '*.o' ! -name 'cap_dummy_main.o' -print0 \
+find "$SRCDIR" -name '*.o' ! -name 'cap_dummy_main.o' -print0 \
   | xargs -0 $AR rcs "$LIB_DIR/libcap_triumviratus_raw.a"
 
 # Merge into a single relocatable .o with all internal symbols localized.
@@ -97,6 +112,15 @@ $LD -r -arch arm64 -o "$LIB_DIR/cap_triumviratus_merged.o" \
   -exported_symbol _cap_triumviratus_run \
   -exported_symbol _cap_triumviratus_main
 rm -f "$LIB_DIR/libcap_triumviratus_raw.a"
+
+# Assert only intended symbols are externally visible
+LEAKED=$(nm -gU "$LIB_DIR/cap_triumviratus_merged.o" | grep -v -E '_cap_triumviratus_(run|main)' || true)
+if [[ -n "$LEAKED" ]]; then
+  echo "ERROR: Leaked symbols in cap_triumviratus_merged.o:" >&2
+  echo "$LEAKED" >&2
+  exit 1
+fi
+echo "Symbol check passed — only _cap_triumviratus_run and _cap_triumviratus_main exported"
 
 # Bundle the NNUE network in the .deb layout
 LAYOUT_DIR="layout/Library/Application Support/ChessAssistantPro"

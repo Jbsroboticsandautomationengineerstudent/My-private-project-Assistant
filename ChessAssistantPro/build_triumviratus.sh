@@ -71,31 +71,21 @@ fi
 OS=$(uname -s)
 if [[ "$OS" == "Linux" ]]; then
   : "${THEOS:?THEOS not set}"
+  echo "THEOS=$THEOS" >&2
   SDK=$(ls -d "$THEOS"/sdks/iPhoneOS*.sdk 2>/dev/null | sort -V | tail -1)
   [[ -n "$SDK" ]] || { echo "ERROR: No iPhoneOS SDK in $THEOS/sdks/" >&2; exit 1; }
-  TOOLCHAIN_BIN=""
-  for d in "$THEOS/toolchain/linux/iphone/bin" "$THEOS/toolchain/linux/iphone/usr/bin"; do
-    if [[ -e "$d/clang++" ]] || ls "$d"/arm64-apple-darwin*-clang++ >/dev/null 2>&1; then
-      chmod +x "$d/"* 2>/dev/null || true
-      TOOLCHAIN_BIN="$d"
-      break
-    fi
-  done
-  [[ -n "$TOOLCHAIN_BIN" ]] || { echo "ERROR: No iOS cross-compiler in THEOS toolchain" >&2; exit 1; }
-  if [[ -e "$TOOLCHAIN_BIN/clang++" ]]; then
-    CXX="$TOOLCHAIN_BIN/clang++"
-    CC="$TOOLCHAIN_BIN/clang"
-    AR="$TOOLCHAIN_BIN/ar"
-    LD="$TOOLCHAIN_BIN/ld"
-    NM="$TOOLCHAIN_BIN/nm"
-  else
-    PREFIX=$(ls "$TOOLCHAIN_BIN"/arm64-apple-darwin*-clang++ 2>/dev/null | head -1 | sed 's/-clang++$//' | xargs basename)
-    CXX="$TOOLCHAIN_BIN/${PREFIX}-clang++"
-    CC="$TOOLCHAIN_BIN/${PREFIX}-clang"
-    AR="$TOOLCHAIN_BIN/${PREFIX}-ar"
-    LD="$TOOLCHAIN_BIN/${PREFIX}-ld"
-    NM="$TOOLCHAIN_BIN/${PREFIX}-nm"
+  TOOLCHAIN_BIN="$THEOS/toolchain/linux/iphone/bin"
+  chmod +x "$TOOLCHAIN_BIN/"* 2>/dev/null || true
+  if [[ ! -e "$TOOLCHAIN_BIN/clang++" ]]; then
+    echo "ERROR: clang++ not at $TOOLCHAIN_BIN/clang++" >&2
+    find "$THEOS/toolchain" -maxdepth 3 >&2 2>/dev/null || true
+    exit 1
   fi
+  CXX="$TOOLCHAIN_BIN/clang++"
+  CC="$TOOLCHAIN_BIN/clang"
+  AR="$TOOLCHAIN_BIN/ar"
+  LD="$TOOLCHAIN_BIN/ld"
+  NM="$TOOLCHAIN_BIN/nm"
   TARGET_FLAGS="-target arm64-apple-ios15.0 -isysroot $SDK"
   NPROC=$(nproc)
   SED_INPLACE=(sed -i)

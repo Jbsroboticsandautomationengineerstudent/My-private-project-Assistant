@@ -71,16 +71,11 @@ fi
 OS=$(uname -s)
 if [[ "$OS" == "Linux" ]]; then
   : "${THEOS:?THEOS not set}"
-  echo "THEOS=$THEOS" >&2
   SDK=$(ls -d "$THEOS"/sdks/iPhoneOS*.sdk 2>/dev/null | sort -V | tail -1)
   [[ -n "$SDK" ]] || { echo "ERROR: No iPhoneOS SDK in $THEOS/sdks/" >&2; exit 1; }
   TOOLCHAIN_BIN="$THEOS/toolchain/linux/iphone/bin"
   chmod +x "$TOOLCHAIN_BIN/"* 2>/dev/null || true
-  if [[ ! -e "$TOOLCHAIN_BIN/clang++" ]]; then
-    echo "ERROR: clang++ not at $TOOLCHAIN_BIN/clang++" >&2
-    find "$THEOS/toolchain" -maxdepth 3 >&2 2>/dev/null || true
-    exit 1
-  fi
+  [[ -x "$TOOLCHAIN_BIN/clang++" ]] || { echo "ERROR: clang++ not executable at $TOOLCHAIN_BIN/clang++" >&2; exit 1; }
   CXX="$TOOLCHAIN_BIN/clang++"
   CC="$TOOLCHAIN_BIN/clang"
   AR="$TOOLCHAIN_BIN/ar"

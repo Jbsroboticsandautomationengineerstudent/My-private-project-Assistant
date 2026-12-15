@@ -31,7 +31,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ github.workspace }}/theos
-          key: theos-linux-ios-v9
+          key: theos-linux-ios-v10
 
       - name: Setup Theos + iOS toolchain + SDK
         if: steps.cache-theos.outputs.cache-hit != 'true'
@@ -65,8 +65,9 @@ jobs:
             TOOLCHAIN_URL="https://github.com/kabiroberai/swift-toolchain-linux/releases/download/v2.3.0/swift-5.8-ubuntu22.04.tar.xz"
           fi
           echo "   Toolchain URL: $TOOLCHAIN_URL"
-          # Tarball layout: <top>/iphone/bin/… and <top>/host/bin/…
-          # Extract to temp dir, then move only the iphone/ subtree.
+          # Tarball layout: <top>/iphone/ and <top>/host/
+          # iphone/bin/clang++ is a symlink to ../../host/bin/clang++,
+          # so both subtrees must be extracted.
           TC_TMP=$(mktemp -d)
           if [[ "$TOOLCHAIN_URL" == *.zst ]]; then
             curl -fsSL -L "$TOOLCHAIN_URL" | zstd -d | tar xf - -C "$TC_TMP" --strip-components=1
@@ -74,11 +75,12 @@ jobs:
             curl -fsSL -L "$TOOLCHAIN_URL" | tar xJf - -C "$TC_TMP" --strip-components=1
           fi
           echo "   Tarball top-level contents: $(ls "$TC_TMP")"
-          mkdir -p "$THEOS/toolchain/linux/iphone"
-          cp -a "$TC_TMP/iphone/"* "$THEOS/toolchain/linux/iphone/"
+          mkdir -p "$THEOS/toolchain/linux"
+          cp -a "$TC_TMP/iphone" "$THEOS/toolchain/linux/"
+          cp -a "$TC_TMP/host" "$THEOS/toolchain/linux/"
           rm -rf "$TC_TMP"
-          # Ensure toolchain binaries are executable (tar/cp may strip +x)
           chmod +x "$THEOS/toolchain/linux/iphone/bin/"* 2>/dev/null || true
+          chmod +x "$THEOS/toolchain/linux/host/bin/"* 2>/dev/null || true
 
           # 4. Install ldid for code signing
           echo "==> Installing ldid..."
@@ -91,22 +93,9 @@ jobs:
 
           # 5. Sanity checks
           echo "==> Verifying installation..."
-          ls -d "$THEOS"/sdks/iPhoneOS*.sdk || { echo "FAIL: No iOS SDK in $THEOS/sdks/"; ls "$THEOS/sdks/"; exit 1; }
-
-          FOUND_TOOLCHAIN=false
-          for bindir in "$THEOS/toolchain/linux/iphone/bin" "$THEOS/toolchain/linux/iphone/usr/bin"; do
-            if ls "$bindir"/clang++ 2>/dev/null || ls "$bindir"/arm64-apple-darwin*-clang++ 2>/dev/null; then
-              echo "Toolchain bin: $bindir"
-              FOUND_TOOLCHAIN=true
-              if [[ "$bindir" == */usr/bin ]] && [[ ! -e "$THEOS/toolchain/linux/iphone/bin" ]]; then
-                ln -s usr/bin "$THEOS/toolchain/linux/iphone/bin"
-                echo "Symlinked bin -> usr/bin"
-              fi
-              break
-            fi
-          done
-          $FOUND_TOOLCHAIN || { echo "FAIL: No clang++ in toolchain"; find "$THEOS/toolchain" -maxdepth 4 -name 'clang*' 2>/dev/null; exit 1; }
-
+          ls -d "$THEOS"/sdks/iPhoneOS*.sdk || { echo "FAIL: No iOS SDK"; exit 1; }
+          test -x "$THEOS/toolchain/linux/iphone/bin/clang++" || { echo "FAIL: clang++ not executable"; exit 1; }
+          "$THEOS/toolchain/linux/iphone/bin/clang++" --version | head -2
           echo "==> Theos setup complete"
 
       - name: Save Theos cache
@@ -114,23 +103,19 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ${{ github.workspace }}/theos
-          key: theos-linux-ios-v9
+          key: theos-linux-ios-v10
 
       - name: Fix toolchain permissions and verify
         run: |
-          # Ensure binaries are executable (cached files may lose +x)
           chmod +x "$THEOS/toolchain/linux/iphone/bin/"* 2>/dev/null || true
+          chmod +x "$THEOS/toolchain/linux/host/bin/"* 2>/dev/null || true
           chmod +x "$THEOS/bin/ldid" 2>/dev/null || true
+          echo "==> clang++:"
+          "$THEOS/toolchain/linux/iphone/bin/clang++" --version 2>&1 | head -2
+          echo "==> ld, ar, nm, install_name_tool:"
+          ls -la "$THEOS/toolchain/linux/iphone/bin/"/{ld,ar,nm,install_name_tool} 2>/dev/null || echo "some tools missing"
           echo "==> SDK:"
           ls -d "$THEOS"/sdks/iPhoneOS*.sdk
-          echo "==> Toolchain bin (first 20):"
-          ls "$THEOS/toolchain/linux/iphone/bin/" | head -20
-          echo "==> clang++ version:"
-          "$THEOS/toolchain/linux/iphone/bin/clang++" --version 2>&1 | head -2
-          echo "==> ld:"
-          ls -la "$THEOS/toolchain/linux/iphone/bin/ld" 2>/dev/null || echo "no ld"
-          echo "==> ar:"
-          ls -la "$THEOS/toolchain/linux/iphone/bin/ar" 2>/dev/null || echo "no ar"
 
       - name: Cache engine sources and networks
         uses: actions/cache@v4

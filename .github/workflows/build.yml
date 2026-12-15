@@ -31,7 +31,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/theos
-          key: theos-linux-ios-v5
+          key: theos-linux-ios-v6
 
       - name: Setup Theos + iOS toolchain + SDK
         if: steps.cache-theos.outputs.cache-hit != 'true'
@@ -60,10 +60,14 @@ jobs:
             | jq -r '[.assets[] | select(.name | test("ubuntu.*\\.tar\\.(xz|zst)$")) | select(.name | test("aarch64") | not)] | sort_by(.name) | last | .browser_download_url')
           echo "   Toolchain URL: $TOOLCHAIN_URL"
           mkdir -p "$THEOS/toolchain/linux/iphone"
+          # Tarball layout: <top>/iphone/bin/… and <top>/host/bin/…
+          # We want only the iphone/ subtree, stripped to bin/… lib/… etc.
           if [[ "$TOOLCHAIN_URL" == *.zst ]]; then
-            curl -fsSL "$TOOLCHAIN_URL" | zstd -d | tar xf - -C "$THEOS/toolchain/linux/iphone" --strip-components=1
+            curl -fsSL "$TOOLCHAIN_URL" | zstd -d | tar xf - -C "$THEOS/toolchain/linux/iphone" \
+              --strip-components=2 --wildcards '*/iphone/*'
           else
-            curl -fsSL "$TOOLCHAIN_URL" | tar xJf - -C "$THEOS/toolchain/linux/iphone" --strip-components=1
+            curl -fsSL "$TOOLCHAIN_URL" | tar xJf - -C "$THEOS/toolchain/linux/iphone" \
+              --strip-components=2 --wildcards '*/iphone/*'
           fi
 
           # 4. Install ldid for code signing

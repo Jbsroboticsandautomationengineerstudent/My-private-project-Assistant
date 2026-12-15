@@ -74,31 +74,31 @@ fi
 echo "CXX=$CXX  AR=$AR  LD=$LD  NM=$NM"
 echo "SDK=$SDK"
 
-# Rename main() so it can coexist in a dylib without symbol collision
-"${SED_INPLACE[@]}" -E 's/\bint[[:space:]]+main[[:space:]]*\(/int cap_sf19_main(/' "$SOURCE_DIR/src/main.cpp"
+# Rename main() — ensure signature is (int argc, char** argv) for stable mangling
+"${SED_INPLACE[@]}" -E 's/\bint[[:space:]]+main[[:space:]]*\([^)]*\)/int cap_sf19_main(int argc, char** argv)/' "$SOURCE_DIR/src/main.cpp"
 grep -q 'cap_sf19_main(' "$SOURCE_DIR/src/main.cpp" || { echo "ERROR: main() rename failed in main.cpp" >&2; exit 1; }
 
 # Copy our entry-point wrapper into the source tree
 cp cap_sf19_entry.cpp "$SOURCE_DIR/src/"
 
-# Compile all .cpp files directly to .o — NO standalone executable link, NO LTO.
+# Compile all .cpp files recursively — includes nnue/, nnue/features/, syzygy/
 SRCDIR="$SOURCE_DIR/src"
 CXXFLAGS="-std=c++17 -O3 -DNDEBUG -fPIE -fno-lto -fvisibility=hidden -fvisibility-inlines-hidden $TARGET_FLAGS -I$SRCDIR"
 
 CPPS=()
 while IFS= read -r -d '' f; do
   CPPS+=("$f")
-done < <(find "$SRCDIR" -maxdepth 1 -name '*.cpp' ! -name 'cap_dummy_main.cpp' -print0)
+done < <(find "$SRCDIR" -name '*.cpp' ! -name 'cap_dummy_main.cpp' -print0)
 
 echo "Compiling ${#CPPS[@]} Stockfish 19 source files (${NPROC} parallel)..."
 for f in "${CPPS[@]}"; do
-  base=$(basename "$f" .cpp)
-  $CXX $CXXFLAGS -c "$f" -o "$SRCDIR/$base.o" &
+  ofile="${f%.cpp}.o"
+  $CXX $CXXFLAGS -c "$f" -o "$ofile" &
 done
 wait
 
 # Archive all .o files into a raw static library
-find "$SRCDIR" -maxdepth 1 -name '*.o' ! -name 'cap_dummy_main.o' -print0 \
+find "$SRCDIR" -name '*.o' ! -name 'cap_dummy_main.o' -print0 \
   | xargs -0 $AR rcs "$LIB_DIR/libcap_sf19_raw.a"
 
 # Merge into a single relocatable .o with all internal symbols localized.
@@ -115,6 +115,13 @@ if [[ -n "$LEAKED" ]]; then
   exit 1
 fi
 echo "Symbol check passed — only _cap_sf19_run exported"
+
+UNDEF=$($NM -u "$LIB_DIR/cap_sf19_merged.o" | grep -E 'Stockfish|cap_sf19_main' || true)
+if [[ -n "$UNDEF" ]]; then
+  echo "ERROR: Critical undefined symbols in cap_sf19_merged.o:" >&2
+  echo "$UNDEF" >&2
+  exit 1
+fi
 
 echo "Built cap_sf19_merged.o ($(du -h "$LIB_DIR/cap_sf19_merged.o" | cut -f1))"
 file "$LIB_DIR/cap_sf19_merged.o"

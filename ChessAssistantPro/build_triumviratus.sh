@@ -102,25 +102,25 @@ echo "SDK=$SDK"
 CXXFLAGS="-std=c++17 -O3 -DNDEBUG -DNNUE_EMBEDDING_OFF -DTRIUMV_C2 -DTRIUMV5_THREATS_INCR -DUSE_POPCNT -DUSE_NEON=8 $TARGET_FLAGS -pthread -fno-lto -fvisibility=hidden -fvisibility-inlines-hidden"
 CFLAGS="-O3 $TARGET_FLAGS -pthread -fno-lto -fvisibility=hidden"
 
-# Rename main() to avoid symbol collision with the app
-"${SED_INPLACE[@]}" -E 's/\bint[[:space:]]+main[[:space:]]*\(/int cap_triumviratus_main(/' "$SOURCE_DIR/source/main.cpp"
+# Rename main() — ensure signature is (int argc, char** argv) for stable mangling
+"${SED_INPLACE[@]}" -E 's/\bint[[:space:]]+main[[:space:]]*\([^)]*\)/int cap_triumviratus_main(int argc, char** argv)/' "$SOURCE_DIR/source/main.cpp"
 grep -q 'cap_triumviratus_main(' "$SOURCE_DIR/source/main.cpp" || { echo "ERROR: main() rename failed in main.cpp" >&2; exit 1; }
 
 # Copy entry-point wrapper into the source tree
 cp cap_triumviratus_entry.cpp "$SOURCE_DIR/source/"
 
-# Compile all source files directly to .o — NO standalone executable link, NO LTO.
+# Compile all source files recursively — includes subdirectories with cn:: namespace
 SRCDIR="$SOURCE_DIR/source"
 
 CPPS=()
 while IFS= read -r -d '' f; do
   CPPS+=("$f")
-done < <(find "$SRCDIR" -maxdepth 1 -name '*.cpp' ! -name 'cap_dummy_main.cpp' -print0)
+done < <(find "$SRCDIR" -name '*.cpp' ! -name 'cap_dummy_main.cpp' -print0)
 
 CS=()
 while IFS= read -r -d '' f; do
   CS+=("$f")
-done < <(find "$SRCDIR" -maxdepth 1 -name '*.c' -print0)
+done < <(find "$SRCDIR" -name '*.c' ! -path '*/fathom/*' -print0)
 if [[ -d "$SRCDIR/fathom" ]]; then
   while IFS= read -r -d '' f; do
     CS+=("$f")
@@ -129,13 +129,12 @@ fi
 
 echo "Compiling ${#CPPS[@]} C++ and ${#CS[@]} C Triumviratus source files (${NPROC} parallel)..."
 for f in "${CPPS[@]}"; do
-  base=$(basename "$f" .cpp)
-  $CXX $CXXFLAGS -I"$SRCDIR" -I"$SRCDIR/fathom" -c "$f" -o "$SRCDIR/$base.o" &
+  ofile="${f%.cpp}.o"
+  $CXX $CXXFLAGS -I"$SRCDIR" -I"$SRCDIR/fathom" -c "$f" -o "$ofile" &
 done
 for f in "${CS[@]}"; do
-  base=$(basename "$f" .c)
-  dir=$(dirname "$f")
-  $CC $CFLAGS -I"$SRCDIR" -I"$SRCDIR/fathom" -c "$f" -o "$dir/$base.o" &
+  ofile="${f%.c}.o"
+  $CC $CFLAGS -I"$SRCDIR" -I"$SRCDIR/fathom" -c "$f" -o "$ofile" &
 done
 wait
 
@@ -157,6 +156,13 @@ if [[ -n "$LEAKED" ]]; then
   exit 1
 fi
 echo "Symbol check passed — only _cap_triumviratus_run exported"
+
+UNDEF=$($NM -u "$LIB_DIR/cap_triumviratus_merged.o" | grep -E '\bcn::|cap_triumviratus_main' || true)
+if [[ -n "$UNDEF" ]]; then
+  echo "ERROR: Critical undefined symbols in cap_triumviratus_merged.o:" >&2
+  echo "$UNDEF" >&2
+  exit 1
+fi
 
 # Bundle the NNUE network in the .deb layout
 LAYOUT_DIR="layout/Library/Application Support/ChessAssistantPro"

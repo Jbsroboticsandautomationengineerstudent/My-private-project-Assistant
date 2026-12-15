@@ -123,9 +123,9 @@ jobs:
           path: |
             ChessAssistantPro/.asset-cache
             ChessAssistantPro/.build-sources
-          key: assets-v3-${{ hashFiles('ChessAssistantPro/prepare_assets.py', 'ChessAssistantPro/build_stockfish19.sh', 'ChessAssistantPro/build_triumviratus.sh') }}
+          key: assets-v4-${{ hashFiles('ChessAssistantPro/prepare_assets.py', 'ChessAssistantPro/build_stockfish19.sh', 'ChessAssistantPro/build_triumviratus.sh') }}
           restore-keys: |
-            assets-v3-
+            assets-v4-
 
       - name: Build package
         working-directory: ./ChessAssistantPro

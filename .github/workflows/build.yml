@@ -26,12 +26,12 @@ jobs:
           sudo apt-get install -y -qq build-essential fakeroot git perl python3 \
             unzip curl dpkg-dev jq zstd
 
-      - name: Cache Theos + toolchain + SDK
+      - name: Restore Theos cache
         id: cache-theos
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ${{ github.workspace }}/theos
-          key: theos-linux-ios-v7
+          key: theos-linux-ios-v8
 
       - name: Setup Theos + iOS toolchain + SDK
         if: steps.cache-theos.outputs.cache-hit != 'true'
@@ -106,6 +106,13 @@ jobs:
           $FOUND_TOOLCHAIN || { echo "FAIL: No clang++ in toolchain"; find "$THEOS/toolchain" -maxdepth 4 -name 'clang*' 2>/dev/null; exit 1; }
 
           echo "==> Theos setup complete"
+
+      - name: Save Theos cache
+        if: steps.cache-theos.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ github.workspace }}/theos
+          key: theos-linux-ios-v8
 
       - name: Verify Theos toolchain layout
         run: |

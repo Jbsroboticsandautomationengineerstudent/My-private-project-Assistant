@@ -75,13 +75,14 @@ if [[ "$OS" == "Linux" ]]; then
   [[ -n "$SDK" ]] || { echo "ERROR: No iPhoneOS SDK in $THEOS/sdks/" >&2; exit 1; }
   TOOLCHAIN_BIN=""
   for d in "$THEOS/toolchain/linux/iphone/bin" "$THEOS/toolchain/linux/iphone/usr/bin"; do
-    if [[ -x "$d/clang++" ]] || ls "$d"/arm64-apple-darwin*-clang++ >/dev/null 2>&1; then
+    if [[ -e "$d/clang++" ]] || ls "$d"/arm64-apple-darwin*-clang++ >/dev/null 2>&1; then
+      chmod +x "$d/"* 2>/dev/null || true
       TOOLCHAIN_BIN="$d"
       break
     fi
   done
   [[ -n "$TOOLCHAIN_BIN" ]] || { echo "ERROR: No iOS cross-compiler in THEOS toolchain" >&2; exit 1; }
-  if [[ -x "$TOOLCHAIN_BIN/clang++" ]]; then
+  if [[ -e "$TOOLCHAIN_BIN/clang++" ]]; then
     CXX="$TOOLCHAIN_BIN/clang++"
     CC="$TOOLCHAIN_BIN/clang"
     AR="$TOOLCHAIN_BIN/ar"

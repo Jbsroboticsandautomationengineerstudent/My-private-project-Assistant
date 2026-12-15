@@ -7104,100 +7104,109 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
             if (useBlitz) BlitzOpenDB(); else BulletOpenDB();
             stmt = useBlitz ? blitzStmt : bulletStmt;
         }
+        BOOL fallbackToMaia = NO;
         if (!stmt) {
             CAPDiscLog(@"[%s] DB not loaded — falling back to Maia3 ONNX", tag);
             CAPAuditLog(CAPEngineNameForGodVal(godVal), @"db_not_loaded_fallback_maia3", nil, position,
                         (CFAbsoluteTimeGetCurrent() - capAuditStart) * 1000.0);
-            goto blitz_bullet_fallback;
+            fallbackToMaia = YES;
         }
 
-        std::string epd = JB18FenToEPD(fen);
-        CAPDiscLog(@"[%s] EPD hash: [%s]", tag, epd.c_str());
-        std::vector<DBCandidate> cands;
-        if (!CAPQuerySQLiteDB(stmt, epd.c_str(), cands)) {
-            CAPUILog(@"%s: position not in database — falling back to Maia3", tag);
-            CAPDiscLog(@"[%s] Position NOT in database — falling back to Maia3 ONNX", tag);
-            CAPAuditLog(CAPEngineNameForGodVal(godVal), useBlitz ? @"blitz_db_miss" : @"bullet_db_miss",
-                        nil, position, (CFAbsoluteTimeGetCurrent() - capAuditStart) * 1000.0);
-            goto blitz_bullet_fallback;
-        }
-        CAPDiscLog(@"[%s] Found %d candidate moves in database", tag, (int)cands.size());
-        int total = 0;
-        for (auto &c : cands) total += c.weight;
-        int pick = arc4random_uniform(total);
-        int cum = 0;
-        std::string chosenMove;
-        for (auto &c : cands) {
-            cum += c.weight;
-            if (pick < cum && chosenMove.empty()) chosenMove = c.uci;
-        }
-        if (chosenMove.empty()) chosenMove = cands[0].uci;
-        int lineCount = std::min((int)cands.size(), 2);
-        EngineLine lines[2] = {};
-        strlcpy(lines[0].move, chosenMove.c_str(), sizeof(lines[0].move));
-        lines[0].value = (int)(cands[0].weight * 100.0 / total);
-        if (lineCount > 1) {
-            int idx2 = (cands[0].uci == chosenMove) ? 1 : 0;
-            strlcpy(lines[1].move, cands[idx2].uci.c_str(), sizeof(lines[1].move));
-            lines[1].value = (int)(cands[idx2].weight * 100.0 / total);
-        }
-        CAPDiscLog(@"[%s] Found move [%s] (picked from %d candidates, weight %d/%d = %d%%)",
-              tag, chosenMove.c_str(), (int)cands.size(),
-              lines[0].value, 100, lines[0].value);
-        CAPUILog(@"suggest: %s %s (from %d candidates)", tag, chosenMove.c_str(), (int)cands.size());
-        CAPDiscLog(@">>> MOVE DELIVERED BY %s: %s", tag, chosenMove.c_str());
-        CAPAuditLog(CAPEngineNameForGodVal(godVal), useBlitz ? @"blitz_db" : @"bullet_db",
-                    @(chosenMove.c_str()), position,
-                    (CFAbsoluteTimeGetCurrent() - capAuditStart) * 1000.0);
-        capDrawingGeneration.store(request, std::memory_order_release);
-        forwarded(lines, lineCount);
-        struct { EngineLine l[2]; } lc = {};
-        memcpy(lc.l, lines, sizeof(lc.l));
-        int countCopy = lineCount;
-        EngineCallback fwdCopy = [forwarded copy];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            if (engineGeneration.load() != request) return;
-            capDrawingGeneration.store(request, std::memory_order_release);
-            fwdCopy(lc.l, countCopy);
-        });
-        return;
-    blitz_bullet_fallback:
-        if (CAPMaiaSession()) {
-            CAPDiscLog(@"[FALLBACK] Blitz/Bullet DB miss — using Maia3 ONNX");
-            int fbRating = kMaia3RatingDefault;
-            BOOL fbBlack = strstr(fen, " b ") != nullptr;
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
-                if (engineGeneration.load() != request) return;
-                CAPMaia3Result r = CAPMaia3DirectONNX(fen, fbRating);
-                if (r.count == 0) {
-                    CAPAuditLog(CAPEngineNameForGodVal(godVal), @"fallback_maia3_failed", nil, position,
-                                (CFAbsoluteTimeGetCurrent() - capAuditStart) * 1000.0);
-                    return;
+        if (!fallbackToMaia) {
+            std::string epd = JB18FenToEPD(fen);
+            CAPDiscLog(@"[%s] EPD hash: [%s]", tag, epd.c_str());
+            std::vector<DBCandidate> cands;
+            if (!CAPQuerySQLiteDB(stmt, epd.c_str(), cands)) {
+                CAPUILog(@"%s: position not in database — falling back to Maia3", tag);
+                CAPDiscLog(@"[%s] Position NOT in database — falling back to Maia3 ONNX", tag);
+                CAPAuditLog(CAPEngineNameForGodVal(godVal), useBlitz ? @"blitz_db_miss" : @"bullet_db_miss",
+                            nil, position, (CFAbsoluteTimeGetCurrent() - capAuditStart) * 1000.0);
+                fallbackToMaia = YES;
+            }
+            if (!fallbackToMaia) {
+                CAPDiscLog(@"[%s] Found %d candidate moves in database", tag, (int)cands.size());
+                int total = 0;
+                for (auto &c : cands) total += c.weight;
+                int pick = arc4random_uniform(total);
+                int cum = 0;
+                std::string chosenMove;
+                for (auto &c : cands) {
+                    cum += c.weight;
+                    if (pick < cum && chosenMove.empty()) chosenMove = c.uci;
                 }
-                EngineLine fbLines[3] = {};
-                for (int i = 0; i < r.count; i++) {
-                    std::string uci = CAPMaia3DecodeIndex(r.indices[i], fbBlack);
-                    if (uci.size() >= 4)
-                        strlcpy(fbLines[i].move, uci.c_str(), sizeof(fbLines[i].move));
-                    fbLines[i].value = (int)(r.probs[i] * 1000);
+                if (chosenMove.empty()) chosenMove = cands[0].uci;
+                int lineCount = std::min((int)cands.size(), 2);
+                EngineLine lines[2] = {};
+                strlcpy(lines[0].move, chosenMove.c_str(), sizeof(lines[0].move));
+                lines[0].value = (int)(cands[0].weight * 100.0 / total);
+                if (lineCount > 1) {
+                    int idx2 = (cands[0].uci == chosenMove) ? 1 : 0;
+                    strlcpy(lines[1].move, cands[idx2].uci.c_str(), sizeof(lines[1].move));
+                    lines[1].value = (int)(cands[idx2].weight * 100.0 / total);
                 }
-                CAPAuditLog(CAPEngineNameForGodVal(godVal),
-                            useBlitz ? @"blitz_fallback_maia3" : @"bullet_fallback_maia3",
-                            @(fbLines[0].move), position,
+                CAPDiscLog(@"[%s] Found move [%s] (picked from %d candidates, weight %d/%d = %d%%)",
+                      tag, chosenMove.c_str(), (int)cands.size(),
+                      lines[0].value, 100, lines[0].value);
+                CAPUILog(@"suggest: %s %s (from %d candidates)", tag, chosenMove.c_str(), (int)cands.size());
+                CAPDiscLog(@">>> MOVE DELIVERED BY %s: %s", tag, chosenMove.c_str());
+                CAPAuditLog(CAPEngineNameForGodVal(godVal), useBlitz ? @"blitz_db" : @"bullet_db",
+                            @(chosenMove.c_str()), position,
                             (CFAbsoluteTimeGetCurrent() - capAuditStart) * 1000.0);
-                dispatch_async(dispatch_get_main_queue(), ^{
+                capDrawingGeneration.store(request, std::memory_order_release);
+                forwarded(lines, lineCount);
+                struct { EngineLine l[2]; } lc = {};
+                memcpy(lc.l, lines, sizeof(lc.l));
+                int countCopy = lineCount;
+                EngineCallback fwdCopy = [forwarded copy];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
                     if (engineGeneration.load() != request) return;
                     capDrawingGeneration.store(request, std::memory_order_release);
-                    forwarded(fbLines, r.count);
+                    fwdCopy(lc.l, countCopy);
                 });
-            });
-        } else {
-            CAPDiscLog(@"[FALLBACK] DB miss + Maia3 unavailable — no arrow (SF16 suppressed)");
-            CAPAuditLog(CAPEngineNameForGodVal(godVal), @"all_fallbacks_exhausted", nil, position,
-                        (CFAbsoluteTimeGetCurrent() - capAuditStart) * 1000.0);
+                return;
+            }
         }
-        return;
+
+        if (fallbackToMaia) {
+            if (CAPMaiaSession()) {
+                CAPDiscLog(@"[FALLBACK] Blitz/Bullet DB miss — using Maia3 ONNX");
+                int fbRating = kMaia3RatingDefault;
+                BOOL fbBlack = strstr(fen, " b ") != nullptr;
+                EngineCallback fbFwdCopy = [forwarded copy];
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+                    if (engineGeneration.load() != request) return;
+                    CAPMaia3Result r = CAPMaia3DirectONNX(fen, fbRating);
+                    if (r.count == 0) {
+                        CAPAuditLog(CAPEngineNameForGodVal(godVal), @"fallback_maia3_failed", nil, position,
+                                    (CFAbsoluteTimeGetCurrent() - capAuditStart) * 1000.0);
+                        return;
+                    }
+                    struct { EngineLine l[3]; } fblc = {};
+                    int fbCountCopy = r.count;
+                    for (int i = 0; i < r.count; i++) {
+                        std::string uci = CAPMaia3DecodeIndex(r.indices[i], fbBlack);
+                        if (uci.size() >= 4)
+                            strlcpy(fblc.l[i].move, uci.c_str(), sizeof(fblc.l[i].move));
+                        fblc.l[i].value = (int)(r.probs[i] * 1000);
+                    }
+                    CAPAuditLog(CAPEngineNameForGodVal(godVal),
+                                useBlitz ? @"blitz_fallback_maia3" : @"bullet_fallback_maia3",
+                                @(fblc.l[0].move), position,
+                                (CFAbsoluteTimeGetCurrent() - capAuditStart) * 1000.0);
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (engineGeneration.load() != request) return;
+                        capDrawingGeneration.store(request, std::memory_order_release);
+                        fbFwdCopy(fblc.l, fbCountCopy);
+                    });
+                });
+            } else {
+                CAPDiscLog(@"[FALLBACK] DB miss + Maia3 unavailable — no arrow (SF16 suppressed)");
+                CAPAuditLog(CAPEngineNameForGodVal(godVal), @"all_fallbacks_exhausted", nil, position,
+                            (CFAbsoluteTimeGetCurrent() - capAuditStart) * 1000.0);
+            }
+            return;
+        }
     }
     if (useMaia3) {
         if (!CAPMaiaSession()) {

@@ -77,6 +77,8 @@ jobs:
           mkdir -p "$THEOS/toolchain/linux/iphone"
           cp -a "$TC_TMP/iphone/"* "$THEOS/toolchain/linux/iphone/"
           rm -rf "$TC_TMP"
+          # Ensure toolchain binaries are executable (tar/cp may strip +x)
+          chmod +x "$THEOS/toolchain/linux/iphone/bin/"* 2>/dev/null || true
 
           # 4. Install ldid for code signing
           echo "==> Installing ldid..."
@@ -114,20 +116,21 @@ jobs:
           path: ${{ github.workspace }}/theos
           key: theos-linux-ios-v8
 
-      - name: Verify Theos toolchain layout
+      - name: Fix toolchain permissions and verify
         run: |
+          # Ensure binaries are executable (cached files may lose +x)
+          chmod +x "$THEOS/toolchain/linux/iphone/bin/"* 2>/dev/null || true
+          chmod +x "$THEOS/bin/ldid" 2>/dev/null || true
           echo "==> SDK:"
           ls -d "$THEOS"/sdks/iPhoneOS*.sdk
-          echo "==> Toolchain bin directory:"
-          ls "$THEOS/toolchain/linux/iphone/bin/" | head -30
-          echo "==> clang++ check:"
-          "$THEOS/toolchain/linux/iphone/bin/clang++" --version 2>&1 | head -3 || echo "clang++ not executable"
-          echo "==> ld check:"
-          ls -la "$THEOS/toolchain/linux/iphone/bin/ld"* 2>/dev/null || echo "no ld found"
-          echo "==> ar check:"
-          ls -la "$THEOS/toolchain/linux/iphone/bin/ar"* 2>/dev/null || echo "no ar found"
-          echo "==> ldid check:"
-          "$THEOS/bin/ldid" 2>&1 | head -1 || echo "ldid not found/executable"
+          echo "==> Toolchain bin (first 20):"
+          ls "$THEOS/toolchain/linux/iphone/bin/" | head -20
+          echo "==> clang++ version:"
+          "$THEOS/toolchain/linux/iphone/bin/clang++" --version 2>&1 | head -2
+          echo "==> ld:"
+          ls -la "$THEOS/toolchain/linux/iphone/bin/ld" 2>/dev/null || echo "no ld"
+          echo "==> ar:"
+          ls -la "$THEOS/toolchain/linux/iphone/bin/ar" 2>/dev/null || echo "no ar"
 
       - name: Cache engine sources and networks
         uses: actions/cache@v4

@@ -52,17 +52,6 @@ if [[ "$OS" == "Linux" ]]; then
   SDK=$(ls -d "$THEOS"/sdks/iPhoneOS*.sdk 2>/dev/null | sort -V | tail -1)
   [[ -n "$SDK" ]] || { echo "ERROR: No iPhoneOS SDK in $THEOS/sdks/" >&2; exit 1; }
   # Auto-detect toolchain bin directory and tool names
-  echo "==> Toolchain detection (THEOS=$THEOS)"
-  echo "    toolchain/ top-level:"
-  ls "$THEOS/toolchain/" 2>&1 || echo "    (no toolchain dir)"
-  echo "    toolchain/linux/:"
-  ls "$THEOS/toolchain/linux/" 2>&1 || echo "    (no linux dir)"
-  echo "    toolchain/linux/iphone/:"
-  ls "$THEOS/toolchain/linux/iphone/" 2>&1 || echo "    (no iphone dir)"
-  echo "    toolchain/linux/iphone/bin/:"
-  ls "$THEOS/toolchain/linux/iphone/bin/" 2>&1 | head -20 || echo "    (no bin dir)"
-  echo "    find clang*:"
-  find "$THEOS/toolchain" -name 'clang*' \( -type f -o -type l \) 2>/dev/null | head -15 || echo "    (none)"
   TOOLCHAIN_BIN=""
   for d in "$THEOS/toolchain/linux/iphone/bin" "$THEOS/toolchain/linux/iphone/usr/bin"; do
     if [[ -x "$d/clang++" ]] || ls "$d"/arm64-apple-darwin*-clang++ >/dev/null 2>&1; then

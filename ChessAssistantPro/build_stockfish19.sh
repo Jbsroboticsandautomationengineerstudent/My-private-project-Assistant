@@ -75,7 +75,8 @@ echo "CXX=$CXX  AR=$AR  LD=$LD  NM=$NM"
 echo "SDK=$SDK"
 
 # Rename main() so it can coexist in a dylib without symbol collision
-"${SED_INPLACE[@]}" 's/^int main(int argc/int cap_sf19_main(int argc/' "$SOURCE_DIR/src/main.cpp"
+"${SED_INPLACE[@]}" -E 's/\bint[[:space:]]+main[[:space:]]*\(/int cap_sf19_main(/' "$SOURCE_DIR/src/main.cpp"
+grep -q 'cap_sf19_main(' "$SOURCE_DIR/src/main.cpp" || { echo "ERROR: main() rename failed in main.cpp" >&2; exit 1; }
 
 # Copy our entry-point wrapper into the source tree
 cp cap_sf19_entry.cpp "$SOURCE_DIR/src/"
@@ -103,18 +104,17 @@ find "$SRCDIR" -maxdepth 1 -name '*.o' ! -name 'cap_dummy_main.o' -print0 \
 # Merge into a single relocatable .o with all internal symbols localized.
 $LD -r -arch arm64 -o "$LIB_DIR/cap_sf19_merged.o" \
   -all_load "$LIB_DIR/libcap_sf19_raw.a" \
-  -exported_symbol _cap_sf19_run \
-  -exported_symbol _cap_sf19_main
+  -exported_symbol _cap_sf19_run
 rm -f "$LIB_DIR/libcap_sf19_raw.a"
 
-# Assert only intended symbols are externally visible
-LEAKED=$($NM -gU "$LIB_DIR/cap_sf19_merged.o" | grep -v -E '_cap_sf19_(run|main)' || true)
+# Assert only the entry-point wrapper is externally visible
+LEAKED=$($NM -gU "$LIB_DIR/cap_sf19_merged.o" | grep -v '_cap_sf19_run' || true)
 if [[ -n "$LEAKED" ]]; then
   echo "ERROR: Leaked symbols in cap_sf19_merged.o:" >&2
   echo "$LEAKED" >&2
   exit 1
 fi
-echo "Symbol check passed — only _cap_sf19_run and _cap_sf19_main exported"
+echo "Symbol check passed — only _cap_sf19_run exported"
 
 echo "Built cap_sf19_merged.o ($(du -h "$LIB_DIR/cap_sf19_merged.o" | cut -f1))"
 file "$LIB_DIR/cap_sf19_merged.o"

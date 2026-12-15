@@ -103,7 +103,8 @@ CXXFLAGS="-std=c++17 -O3 -DNDEBUG -DNNUE_EMBEDDING_OFF -DTRIUMV_C2 -DTRIUMV5_THR
 CFLAGS="-O3 $TARGET_FLAGS -pthread -fno-lto -fvisibility=hidden"
 
 # Rename main() to avoid symbol collision with the app
-"${SED_INPLACE[@]}" 's/^int main(int argc/int cap_triumviratus_main(int argc/' "$SOURCE_DIR/source/main.cpp"
+"${SED_INPLACE[@]}" -E 's/\bint[[:space:]]+main[[:space:]]*\(/int cap_triumviratus_main(/' "$SOURCE_DIR/source/main.cpp"
+grep -q 'cap_triumviratus_main(' "$SOURCE_DIR/source/main.cpp" || { echo "ERROR: main() rename failed in main.cpp" >&2; exit 1; }
 
 # Copy entry-point wrapper into the source tree
 cp cap_triumviratus_entry.cpp "$SOURCE_DIR/source/"
@@ -145,18 +146,17 @@ find "$SRCDIR" -name '*.o' ! -name 'cap_dummy_main.o' -print0 \
 # Merge into a single relocatable .o with all internal symbols localized.
 $LD -r -arch arm64 -o "$LIB_DIR/cap_triumviratus_merged.o" \
   -all_load "$LIB_DIR/libcap_triumviratus_raw.a" \
-  -exported_symbol _cap_triumviratus_run \
-  -exported_symbol _cap_triumviratus_main
+  -exported_symbol _cap_triumviratus_run
 rm -f "$LIB_DIR/libcap_triumviratus_raw.a"
 
-# Assert only intended symbols are externally visible
-LEAKED=$($NM -gU "$LIB_DIR/cap_triumviratus_merged.o" | grep -v -E '_cap_triumviratus_(run|main)' || true)
+# Assert only the entry-point wrapper is externally visible
+LEAKED=$($NM -gU "$LIB_DIR/cap_triumviratus_merged.o" | grep -v '_cap_triumviratus_run' || true)
 if [[ -n "$LEAKED" ]]; then
   echo "ERROR: Leaked symbols in cap_triumviratus_merged.o:" >&2
   echo "$LEAKED" >&2
   exit 1
 fi
-echo "Symbol check passed — only _cap_triumviratus_run and _cap_triumviratus_main exported"
+echo "Symbol check passed — only _cap_triumviratus_run exported"
 
 # Bundle the NNUE network in the .deb layout
 LAYOUT_DIR="layout/Library/Application Support/ChessAssistantPro"

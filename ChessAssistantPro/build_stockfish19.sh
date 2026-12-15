@@ -9,7 +9,6 @@ NET_NAME=nn-1a298aa575a0.nnue
 NET_URL="https://tests.stockfishchess.org/api/nn/$NET_NAME"
 mkdir -p "$CACHE_DIR" "$LIB_DIR" .build-sources
 
-# shasum may not exist on Linux; fall back to sha256sum
 sha_cmd() {
   if command -v shasum >/dev/null 2>&1; then
     shasum -a 256 "$1" | cut -c 1-12
@@ -48,12 +47,32 @@ fi
 # Detect platform and set toolchain paths
 OS=$(uname -s)
 if [[ "$OS" == "Linux" ]]; then
-  TOOLCHAIN="${THEOS:?THEOS not set}/toolchain/linux/iphone/bin"
-  SDK="${THEOS}/sdks/iPhoneOS16.5.sdk"
-  CXX="$TOOLCHAIN/clang++"
-  AR="$TOOLCHAIN/arm64-apple-darwin14-ar"
-  LD="$TOOLCHAIN/arm64-apple-darwin14-ld"
-  NM="$TOOLCHAIN/arm64-apple-darwin14-nm"
+  : "${THEOS:?THEOS not set}"
+  # Auto-detect SDK
+  SDK=$(ls -d "$THEOS"/sdks/iPhoneOS*.sdk 2>/dev/null | sort -V | tail -1)
+  [[ -n "$SDK" ]] || { echo "ERROR: No iPhoneOS SDK in $THEOS/sdks/" >&2; exit 1; }
+  # Auto-detect toolchain bin directory and tool names
+  TOOLCHAIN_BIN=""
+  for d in "$THEOS/toolchain/linux/iphone/bin" "$THEOS/toolchain/linux/iphone/usr/bin"; do
+    if [[ -x "$d/clang++" ]] || ls "$d"/arm64-apple-darwin*-clang++ >/dev/null 2>&1; then
+      TOOLCHAIN_BIN="$d"
+      break
+    fi
+  done
+  [[ -n "$TOOLCHAIN_BIN" ]] || { echo "ERROR: No iOS cross-compiler in THEOS toolchain" >&2; exit 1; }
+  # Determine tool names (with or without arch prefix)
+  if [[ -x "$TOOLCHAIN_BIN/clang++" ]]; then
+    CXX="$TOOLCHAIN_BIN/clang++"
+    AR="$TOOLCHAIN_BIN/ar"
+    LD="$TOOLCHAIN_BIN/ld"
+    NM="$TOOLCHAIN_BIN/nm"
+  else
+    PREFIX=$(ls "$TOOLCHAIN_BIN"/arm64-apple-darwin*-clang++ 2>/dev/null | head -1 | sed 's/-clang++$//' | xargs basename)
+    CXX="$TOOLCHAIN_BIN/${PREFIX}-clang++"
+    AR="$TOOLCHAIN_BIN/${PREFIX}-ar"
+    LD="$TOOLCHAIN_BIN/${PREFIX}-ld"
+    NM="$TOOLCHAIN_BIN/${PREFIX}-nm"
+  fi
   TARGET_FLAGS="-target arm64-apple-ios15.0 -isysroot $SDK"
   NPROC=$(nproc)
   SED_INPLACE=(sed -i)
@@ -67,6 +86,9 @@ else
   NPROC=$(sysctl -n hw.ncpu)
   SED_INPLACE=(sed -i '')
 fi
+
+echo "CXX=$CXX  AR=$AR  LD=$LD  NM=$NM"
+echo "SDK=$SDK"
 
 # Rename main() so it can coexist in a dylib without symbol collision
 "${SED_INPLACE[@]}" 's/^int main(int argc/int cap_sf19_main(int argc/' "$SOURCE_DIR/src/main.cpp"

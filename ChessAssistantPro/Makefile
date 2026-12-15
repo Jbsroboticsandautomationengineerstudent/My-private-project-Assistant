@@ -41,8 +41,15 @@ before-all::
 # bundle when sideloaded (no jailbreak runtime paths).
 after-stage::
 	@if [ "$$(uname -s)" = "Linux" ]; then \
-		$(THEOS)/toolchain/linux/iphone/bin/arm64-apple-darwin14-install_name_tool \
-			-change @rpath/onnxruntime.framework/onnxruntime \
+		INT=""; \
+		for d in "$(THEOS)/toolchain/linux/iphone/bin" "$(THEOS)/toolchain/linux/iphone/usr/bin"; do \
+			if [ -x "$$d/install_name_tool" ]; then INT="$$d/install_name_tool"; break; fi; \
+			for f in "$$d"/arm64-apple-darwin*-install_name_tool; do \
+				[ -x "$$f" ] && INT="$$f" && break 2; \
+			done; \
+		done; \
+		[ -n "$$INT" ] || { echo "ERROR: install_name_tool not found in THEOS toolchain"; exit 1; }; \
+		"$$INT" -change @rpath/onnxruntime.framework/onnxruntime \
 			@executable_path/Frameworks/onnxruntime.framework/onnxruntime \
 			$(THEOS_STAGING_DIR)/Library/MobileSubstrate/DynamicLibraries/ChessAssistantPro.dylib; \
 	else \

@@ -11,7 +11,6 @@ CACHE_DIR=.asset-cache/triumviratus
 LIB_DIR=.asset-cache/lib
 mkdir -p "$CACHE_DIR" "$LIB_DIR" .build-sources
 
-# shasum may not exist on Linux; fall back to sha256sum
 sha_verify() {
   if command -v shasum >/dev/null 2>&1; then
     printf '%s  %s\n' "$1" "$2" | shasum -a 256 -c - >/dev/null 2>&1
@@ -71,13 +70,31 @@ fi
 # Detect platform and set toolchain paths
 OS=$(uname -s)
 if [[ "$OS" == "Linux" ]]; then
-  TOOLCHAIN="${THEOS:?THEOS not set}/toolchain/linux/iphone/bin"
-  SDK="${THEOS}/sdks/iPhoneOS16.5.sdk"
-  CXX="$TOOLCHAIN/clang++"
-  CC="$TOOLCHAIN/clang"
-  AR="$TOOLCHAIN/arm64-apple-darwin14-ar"
-  LD="$TOOLCHAIN/arm64-apple-darwin14-ld"
-  NM="$TOOLCHAIN/arm64-apple-darwin14-nm"
+  : "${THEOS:?THEOS not set}"
+  SDK=$(ls -d "$THEOS"/sdks/iPhoneOS*.sdk 2>/dev/null | sort -V | tail -1)
+  [[ -n "$SDK" ]] || { echo "ERROR: No iPhoneOS SDK in $THEOS/sdks/" >&2; exit 1; }
+  TOOLCHAIN_BIN=""
+  for d in "$THEOS/toolchain/linux/iphone/bin" "$THEOS/toolchain/linux/iphone/usr/bin"; do
+    if [[ -x "$d/clang++" ]] || ls "$d"/arm64-apple-darwin*-clang++ >/dev/null 2>&1; then
+      TOOLCHAIN_BIN="$d"
+      break
+    fi
+  done
+  [[ -n "$TOOLCHAIN_BIN" ]] || { echo "ERROR: No iOS cross-compiler in THEOS toolchain" >&2; exit 1; }
+  if [[ -x "$TOOLCHAIN_BIN/clang++" ]]; then
+    CXX="$TOOLCHAIN_BIN/clang++"
+    CC="$TOOLCHAIN_BIN/clang"
+    AR="$TOOLCHAIN_BIN/ar"
+    LD="$TOOLCHAIN_BIN/ld"
+    NM="$TOOLCHAIN_BIN/nm"
+  else
+    PREFIX=$(ls "$TOOLCHAIN_BIN"/arm64-apple-darwin*-clang++ 2>/dev/null | head -1 | sed 's/-clang++$//' | xargs basename)
+    CXX="$TOOLCHAIN_BIN/${PREFIX}-clang++"
+    CC="$TOOLCHAIN_BIN/${PREFIX}-clang"
+    AR="$TOOLCHAIN_BIN/${PREFIX}-ar"
+    LD="$TOOLCHAIN_BIN/${PREFIX}-ld"
+    NM="$TOOLCHAIN_BIN/${PREFIX}-nm"
+  fi
   TARGET_FLAGS="-target arm64-apple-ios15.0 -isysroot $SDK"
   NPROC=$(nproc)
   SED_INPLACE=(sed -i)
@@ -93,6 +110,9 @@ else
   SED_INPLACE=(sed -i '')
 fi
 
+echo "CXX=$CXX  CC=$CC  AR=$AR  LD=$LD  NM=$NM"
+echo "SDK=$SDK"
+
 CXXFLAGS="-std=c++17 -O3 -DNDEBUG -DNNUE_EMBEDDING_OFF -DTRIUMV_C2 -DTRIUMV5_THREATS_INCR -DUSE_POPCNT -DUSE_NEON=8 $TARGET_FLAGS -pthread -fno-lto -fvisibility=hidden -fvisibility-inlines-hidden"
 CFLAGS="-O3 $TARGET_FLAGS -pthread -fno-lto -fvisibility=hidden"
 
@@ -102,7 +122,7 @@ CFLAGS="-O3 $TARGET_FLAGS -pthread -fno-lto -fvisibility=hidden"
 # Copy entry-point wrapper into the source tree
 cp cap_triumviratus_entry.cpp "$SOURCE_DIR/source/"
 
-# Compile all .cpp files directly to .o — NO standalone executable link, NO LTO.
+# Compile all source files directly to .o — NO standalone executable link, NO LTO.
 SRCDIR="$SOURCE_DIR/source"
 
 CPPS=()

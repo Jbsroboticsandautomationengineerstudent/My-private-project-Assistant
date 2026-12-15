@@ -24,37 +24,78 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq build-essential fakeroot git perl python3 \
-            unzip curl dpkg-dev clang lld llvm libtinfo5 2>/dev/null || \
-          sudo apt-get install -y -qq build-essential fakeroot git perl python3 \
-            unzip curl dpkg-dev clang lld llvm
+            unzip curl dpkg-dev jq zstd
 
       - name: Cache Theos + toolchain + SDK
         id: cache-theos
         uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/theos
-          key: theos-linux-ios-v3
+          key: theos-linux-ios-v5
 
       - name: Setup Theos + iOS toolchain + SDK
         if: steps.cache-theos.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          # Clone Theos
+
+          # 1. Clone Theos
           git clone --recursive https://github.com/theos/theos.git "$THEOS"
 
-          # Install Linux iOS toolchain
-          TOOLCHAIN_URL="https://github.com/theos/toolchain/releases/latest/download/linux-ios-arm64e-clang-toolchain.tar.zst"
-          mkdir -p "$THEOS/toolchain/linux/iphone"
-          curl -fsSL "$TOOLCHAIN_URL" | tar --use-compress-program=unzstd -xf - -C "$THEOS/toolchain/linux/iphone" --strip-components=1 2>/dev/null || {
-            # Fallback: try .xz format
-            TOOLCHAIN_URL="https://github.com/theos/toolchain/releases/latest/download/linux-ios-arm64e-clang-toolchain.tar.xz"
-            curl -fsSL "$TOOLCHAIN_URL" | tar xJf - -C "$THEOS/toolchain/linux/iphone" --strip-components=1
-          }
-
-          # Install patched iPhoneOS SDK
-          SDK_URL="https://github.com/theos/sdks/releases/latest/download/iPhoneOS16.5.sdk.tar.xz"
+          # 2. Download iPhoneOS SDK via GitHub Releases API (theos/sdks)
+          echo "==> Resolving iOS SDK URL from theos/sdks releases..."
+          SDK_URL=$(curl -fsSL https://api.github.com/repos/theos/sdks/releases/latest \
+            | jq -r '.assets[] | select(.name | test("iPhoneOS16\\.5\\.sdk")) | .browser_download_url')
+          if [[ -z "$SDK_URL" || "$SDK_URL" == "null" ]]; then
+            # Fallback: try any iPhoneOS SDK
+            SDK_URL=$(curl -fsSL https://api.github.com/repos/theos/sdks/releases/latest \
+              | jq -r '[.assets[] | select(.name | test("^iPhoneOS.*\\.sdk\\.tar")) | .browser_download_url] | sort | last')
+          fi
+          echo "   SDK URL: $SDK_URL"
           mkdir -p "$THEOS/sdks"
           curl -fsSL "$SDK_URL" | tar xJf - -C "$THEOS/sdks"
+
+          # 3. Download Linux iOS toolchain via GitHub Releases API (kabiroberai/swift-toolchain-linux)
+          echo "==> Resolving Linux iOS toolchain URL..."
+          TOOLCHAIN_URL=$(curl -fsSL https://api.github.com/repos/kabiroberai/swift-toolchain-linux/releases/latest \
+            | jq -r '[.assets[] | select(.name | test("ubuntu.*\\.tar\\.(xz|zst)$")) | select(.name | test("aarch64") | not)] | sort_by(.name) | last | .browser_download_url')
+          echo "   Toolchain URL: $TOOLCHAIN_URL"
+          mkdir -p "$THEOS/toolchain/linux/iphone"
+          if [[ "$TOOLCHAIN_URL" == *.zst ]]; then
+            curl -fsSL "$TOOLCHAIN_URL" | zstd -d | tar xf - -C "$THEOS/toolchain/linux/iphone" --strip-components=1
+          else
+            curl -fsSL "$TOOLCHAIN_URL" | tar xJf - -C "$THEOS/toolchain/linux/iphone" --strip-components=1
+          fi
+
+          # 4. Install ldid for code signing
+          echo "==> Installing ldid..."
+          LDID_URL=$(curl -fsSL https://api.github.com/repos/ProcursusTeam/ldid/releases/latest \
+            | jq -r '.assets[] | select(.name == "ldid_linux_x86_64") | .browser_download_url')
+          if [[ -n "$LDID_URL" && "$LDID_URL" != "null" ]]; then
+            curl -fsSL "$LDID_URL" -o "$THEOS/bin/ldid"
+            chmod +x "$THEOS/bin/ldid"
+          fi
+
+          # 5. Sanity checks
+          echo "==> Verifying installation..."
+          ls -d "$THEOS"/sdks/iPhoneOS*.sdk || { echo "FAIL: No iOS SDK in $THEOS/sdks/"; ls "$THEOS/sdks/"; exit 1; }
+
+          # Find toolchain binaries (may be in bin/ or usr/bin/)
+          FOUND_TOOLCHAIN=false
+          for bindir in "$THEOS/toolchain/linux/iphone/bin" "$THEOS/toolchain/linux/iphone/usr/bin"; do
+            if ls "$bindir"/clang++ 2>/dev/null || ls "$bindir"/arm64-apple-darwin*-clang++ 2>/dev/null; then
+              echo "Toolchain bin: $bindir"
+              FOUND_TOOLCHAIN=true
+              # If tools are in usr/bin, symlink bin -> usr/bin for Theos compatibility
+              if [[ "$bindir" == */usr/bin ]] && [[ ! -e "$THEOS/toolchain/linux/iphone/bin" ]]; then
+                ln -s usr/bin "$THEOS/toolchain/linux/iphone/bin"
+                echo "Symlinked bin -> usr/bin"
+              fi
+              break
+            fi
+          done
+          $FOUND_TOOLCHAIN || { echo "FAIL: No clang++ in toolchain"; find "$THEOS/toolchain" -name 'clang*' 2>/dev/null; exit 1; }
+
+          echo "==> Theos setup complete"
 
       - name: Cache engine sources and networks
         uses: actions/cache@v4

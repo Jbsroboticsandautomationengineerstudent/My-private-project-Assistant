@@ -6360,59 +6360,83 @@ static NSString *CAPFindOrDecompressDB(NSString *dbName, NSString *gzName, const
 
 static sqlite3 *blitzSQLite = nil;
 static sqlite3_stmt *blitzStmt = nil;
+static std::atomic<bool> blitzOpening{false};
 
 static void BlitzOpenDB(void) {
-    if (blitzSQLite) return;
+    if (blitzStmt) return;
+    bool expected = false;
+    if (!blitzOpening.compare_exchange_strong(expected, true)) return;
     CAPDiscLog(@"[BLITZ ENGINE] Searching for blitz_db.sqlite...");
     NSString *found = CAPFindOrDecompressDB(@"blitz_db.sqlite", @"blitz_db.sqlite.gz", "BLITZ ENGINE");
     if (!found) {
         CAPDiscLog(@"[BLITZ ENGINE] DB FAILED TO LOAD — blitz_db.sqlite(.gz) not found anywhere");
+        blitzOpening.store(false);
         return;
     }
     CAPDiscLog(@"[BLITZ ENGINE] Found DB at: %@", found);
-    int rc = sqlite3_open_v2([found fileSystemRepresentation], &blitzSQLite,
+    sqlite3 *db = nil;
+    int rc = sqlite3_open_v2([found fileSystemRepresentation], &db,
                              SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, NULL);
     if (rc != SQLITE_OK) {
-        CAPDiscLog(@"[BLITZ ENGINE] DB FAILED TO LOAD — sqlite3_open failed: %s", sqlite3_errmsg(blitzSQLite));
-        blitzSQLite = nil; return;
+        CAPDiscLog(@"[BLITZ ENGINE] DB FAILED TO LOAD — sqlite3_open failed: %s", sqlite3_errmsg(db));
+        if (db) sqlite3_close(db);
+        blitzOpening.store(false);
+        return;
     }
-    sqlite3_exec(blitzSQLite, "PRAGMA mmap_size=268435456;", NULL, NULL, NULL);
-    rc = sqlite3_prepare_v2(blitzSQLite,
+    sqlite3_exec(db, "PRAGMA mmap_size=268435456;", NULL, NULL, NULL);
+    sqlite3_stmt *stmt = nil;
+    rc = sqlite3_prepare_v2(db,
         "SELECT uci, cnt FROM moves WHERE epd = ? ORDER BY cnt DESC", -1,
-        &blitzStmt, NULL);
+        &stmt, NULL);
     if (rc != SQLITE_OK) {
-        CAPDiscLog(@"[BLITZ ENGINE] DB FAILED TO LOAD — prepare failed: %s", sqlite3_errmsg(blitzSQLite));
-        sqlite3_close(blitzSQLite); blitzSQLite = nil; return;
+        CAPDiscLog(@"[BLITZ ENGINE] DB FAILED TO LOAD — prepare failed: %s", sqlite3_errmsg(db));
+        sqlite3_close(db);
+        blitzOpening.store(false);
+        return;
     }
+    blitzSQLite = db;
+    blitzStmt = stmt;
     CAPDiscLog(@"[BLITZ ENGINE] DB loaded successfully from %@", found);
 }
 
 static sqlite3 *bulletSQLite = nil;
 static sqlite3_stmt *bulletStmt = nil;
+static std::atomic<bool> bulletOpening{false};
 
 static void BulletOpenDB(void) {
-    if (bulletSQLite) return;
+    if (bulletStmt) return;
+    bool expected = false;
+    if (!bulletOpening.compare_exchange_strong(expected, true)) return;
     CAPDiscLog(@"[BULLET ENGINE] Searching for bullet_db.sqlite...");
     NSString *found = CAPFindOrDecompressDB(@"bullet_db.sqlite", @"bullet_db.sqlite.gz", "BULLET ENGINE");
     if (!found) {
         CAPDiscLog(@"[BULLET ENGINE] DB FAILED TO LOAD — not found anywhere");
+        bulletOpening.store(false);
         return;
     }
     CAPDiscLog(@"[BULLET ENGINE] Found DB at: %@", found);
-    int rc = sqlite3_open_v2([found fileSystemRepresentation], &bulletSQLite,
+    sqlite3 *db = nil;
+    int rc = sqlite3_open_v2([found fileSystemRepresentation], &db,
                              SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, NULL);
     if (rc != SQLITE_OK) {
-        CAPDiscLog(@"[BULLET ENGINE] DB FAILED TO LOAD — sqlite3_open failed: %s", sqlite3_errmsg(bulletSQLite));
-        bulletSQLite = nil; return;
+        CAPDiscLog(@"[BULLET ENGINE] DB FAILED TO LOAD — sqlite3_open failed: %s", sqlite3_errmsg(db));
+        if (db) sqlite3_close(db);
+        bulletOpening.store(false);
+        return;
     }
-    sqlite3_exec(bulletSQLite, "PRAGMA mmap_size=268435456;", NULL, NULL, NULL);
-    rc = sqlite3_prepare_v2(bulletSQLite,
+    sqlite3_exec(db, "PRAGMA mmap_size=268435456;", NULL, NULL, NULL);
+    sqlite3_stmt *stmt = nil;
+    rc = sqlite3_prepare_v2(db,
         "SELECT uci, cnt FROM moves WHERE epd = ? ORDER BY cnt DESC", -1,
-        &bulletStmt, NULL);
+        &stmt, NULL);
     if (rc != SQLITE_OK) {
-        CAPDiscLog(@"[BULLET ENGINE] DB FAILED TO LOAD — prepare failed: %s", sqlite3_errmsg(bulletSQLite));
-        sqlite3_close(bulletSQLite); bulletSQLite = nil; return;
+        CAPDiscLog(@"[BULLET ENGINE] DB FAILED TO LOAD — prepare failed: %s", sqlite3_errmsg(db));
+        sqlite3_close(db);
+        bulletOpening.store(false);
+        return;
     }
+    bulletSQLite = db;
+    bulletStmt = stmt;
     CAPDiscLog(@"[BULLET ENGINE] DB loaded successfully from %@", found);
 }
 
@@ -7096,19 +7120,20 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
         return;
     }
     if (useBlitz || useBullet) {
+        CAPStopActiveInProcessEngine();
         const char *tag = useBlitz ? "BLITZ ENGINE" : "BULLET ENGINE";
         CAPDiscLog(@"[%s] Querying FEN [%s]", tag, fen);
         sqlite3_stmt *stmt = useBlitz ? blitzStmt : bulletStmt;
         if (!stmt) {
-            CAPDiscLog(@"[%s] DB not open yet, opening now...", tag);
-            if (useBlitz) BlitzOpenDB(); else BulletOpenDB();
-            stmt = useBlitz ? blitzStmt : bulletStmt;
+            CAPDiscLog(@"[%s] DB not ready — kicking off background open, falling back to Maia3", tag);
+            CAPAuditLog(CAPEngineNameForGodVal(godVal), @"db_decompressing_fallback_maia3", nil, position,
+                        (CFAbsoluteTimeGetCurrent() - capAuditStart) * 1000.0);
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                if (useBlitz) BlitzOpenDB(); else BulletOpenDB();
+            });
         }
         BOOL fallbackToMaia = NO;
         if (!stmt) {
-            CAPDiscLog(@"[%s] DB not loaded — falling back to Maia3 ONNX", tag);
-            CAPAuditLog(CAPEngineNameForGodVal(godVal), @"db_not_loaded_fallback_maia3", nil, position,
-                        (CFAbsoluteTimeGetCurrent() - capAuditStart) * 1000.0);
             fallbackToMaia = YES;
         }
 

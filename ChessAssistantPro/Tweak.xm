@@ -66,6 +66,10 @@ static NSString *capLastOutgoingMove = nil;
 static BOOL capSuppressChessDylib = YES;
 static std::atomic<uint64_t> capDrawingGeneration{0};
 static std::atomic<uint64_t> engineGeneration{0};
+static BOOL capEngineHookVerified = NO;
+static BOOL capMaiaHookVerified = NO;
+static __strong id capGameObject = nil;
+static NSString *capLastIndependentFEN = nil;
 
 static NSString *CAPEngineNameForGodVal(NSInteger godVal) {
     switch (godVal) {
@@ -779,6 +783,7 @@ static void CAPSHook##N(id self, SEL _cmd, id val) { \
         struct objc_super sup = { self, class_getSuperclass(object_getClass(self)) }; \
         ((void (*)(struct objc_super *, SEL, id))objc_msgSendSuper)(&sup, _cmd, val); \
     } \
+    capGameObject = self; \
 }
 
 CAP_SH_HOOK(0) CAP_SH_HOOK(1) CAP_SH_HOOK(2) CAP_SH_HOOK(3)
@@ -819,12 +824,33 @@ static void CAPHookCHLiveGame(void) {
     CAPUILog(@"SF16 setters hooked: %d across game classes", capSHIdx);
 }
 
+// Forward declarations — defined after all engine helpers
+static void CAPIndependentEngineAnalysis(void);
+static CGColorRef CAPEngineArrowColor(void);
+
 // === Hook NSTimer creation from Chess.dylib ===
 // Chess.dylib uses an NSTimer for its engine poller. Block future timer creation.
 typedef NSTimer *(*CAPTimerBlockIMP)(id, SEL, NSTimeInterval, BOOL, id);
 static CAPTimerBlockIMP capOrigTimerBlock = NULL;
 static NSTimer *CAPHookedTimerBlock(id self, SEL _cmd, NSTimeInterval interval,
                                      BOOL repeats, id block) {
+    void *caller = __builtin_return_address(0);
+    BOOL fromChessDylib = NO;
+    {
+        Dl_info info = {};
+        if (caller && dladdr(caller, &info) && info.dli_fname)
+            fromChessDylib = (strstr(info.dli_fname, "/Chess.dylib") != NULL);
+    }
+    if (fromChessDylib && repeats && interval >= 0.3 && interval <= 15.0) {
+        CAPUILog(@"[TIMER-INTERCEPT] Chess.dylib engine timer (%.1fs) wrapped", interval);
+        __block id origBlock = [block copy];
+        id wrapper = ^(NSTimer *timer) {
+            if (origBlock) ((void(^)(NSTimer *))origBlock)(timer);
+            if (capSuppressChessDylib && !capEngineHookVerified)
+                CAPIndependentEngineAnalysis();
+        };
+        return capOrigTimerBlock(self, _cmd, interval, repeats, wrapper);
+    }
     return capOrigTimerBlock(self, _cmd, interval, repeats, block);
 }
 
@@ -1348,6 +1374,27 @@ static NSString *CAPPositionKey(NSString *fen) {
         if (part.length && fields.count < 4) [fields addObject:part];
     }
     return fields.count == 4 ? [fields componentsJoinedByString:@" "] : nil;
+}
+
+static NSString *CAPReadFENFromGameObject(void) {
+    id game = capGameObject;
+    if (!game) return nil;
+    static const char *fenGetters[] = {
+        "getCurrentFen", "currentFEN", "fenString", "boardFEN",
+        "currentPosition", "positionFEN", "boardPosition", "gameFEN",
+        "fenAfterMove", "initialFEN", NULL
+    };
+    for (int i = 0; fenGetters[i]; i++) {
+        SEL sel = sel_registerName(fenGetters[i]);
+        if (![game respondsToSelector:sel]) continue;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+        id val = [game performSelector:sel];
+#pragma clang diagnostic pop
+        if ([val isKindOfClass:[NSString class]] && [(NSString *)val length] > 10)
+            return (NSString *)val;
+    }
+    return nil;
 }
 
 static BOOL CAPMoveWord(NSString *name) {
@@ -7047,6 +7094,226 @@ static std::string CAPMaia3DecodeIndex(int idx, BOOL blackToMove) {
     return std::string(uci);
 }
 
+// === Self-contained arrow overlay (independent of Chess.dylib arrow layers) ===
+static const NSInteger kCAPArrowOverlayTag = 7778899;
+
+static CGPathRef CAPCreateArrowPath(CGPoint from, CGPoint to, CGFloat cellSize) {
+    CGFloat dx = to.x - from.x, dy = to.y - from.y;
+    CGFloat length = hypot(dx, dy);
+    if (length < 1.0) return NULL;
+    CGFloat nx = dx / length, ny = dy / length;
+    CGFloat px = -ny, py = nx;
+    CGFloat headLen = cellSize * 0.35;
+    CGFloat headW = cellSize * 0.25;
+    CGFloat shaftW = cellSize * 0.08;
+    CGFloat shaftEnd = length - headLen;
+    if (shaftEnd < headLen) shaftEnd = length * 0.4;
+    CGMutablePathRef path = CGPathCreateMutable();
+    CGPathMoveToPoint(path, NULL, from.x + px * shaftW, from.y + py * shaftW);
+    CGPathAddLineToPoint(path, NULL, from.x + nx * shaftEnd + px * shaftW,
+                         from.y + ny * shaftEnd + py * shaftW);
+    CGPathAddLineToPoint(path, NULL, from.x + nx * shaftEnd + px * headW,
+                         from.y + ny * shaftEnd + py * headW);
+    CGPathAddLineToPoint(path, NULL, to.x, to.y);
+    CGPathAddLineToPoint(path, NULL, from.x + nx * shaftEnd - px * headW,
+                         from.y + ny * shaftEnd - py * headW);
+    CGPathAddLineToPoint(path, NULL, from.x + nx * shaftEnd - px * shaftW,
+                         from.y + ny * shaftEnd - py * shaftW);
+    CGPathAddLineToPoint(path, NULL, from.x - px * shaftW, from.y - py * shaftW);
+    CGPathCloseSubpath(path);
+    return path;
+}
+
+static BOOL CAPBoardIsFlipped(void) {
+    id game = capGameObject;
+    if (!game) return NO;
+    static const char *boolGetters[] = {
+        "isPlayerBlack", "isBlack", "boardFlipped", "isBoardFlipped", NULL
+    };
+    for (int i = 0; boolGetters[i]; i++) {
+        SEL sel = sel_registerName(boolGetters[i]);
+        if (![game respondsToSelector:sel]) continue;
+        return ((BOOL(*)(id,SEL))objc_msgSend)(game, sel);
+    }
+    static const char *whiteGetters[] = { "isPlayerWhite", "isWhite", NULL };
+    for (int i = 0; whiteGetters[i]; i++) {
+        SEL sel = sel_registerName(whiteGetters[i]);
+        if (![game respondsToSelector:sel]) continue;
+        return !((BOOL(*)(id,SEL))objc_msgSend)(game, sel);
+    }
+    return NO;
+}
+
+static void CAPDrawArrowsOnBoard(NSArray<NSString *> *movesUCI) {
+    UIView *board = CAPVisibleSwiftBoard();
+    if (!board) return;
+    UIView *overlay = [board viewWithTag:kCAPArrowOverlayTag];
+    if (!overlay) {
+        overlay = [[UIView alloc] initWithFrame:board.bounds];
+        overlay.tag = kCAPArrowOverlayTag;
+        overlay.userInteractionEnabled = NO;
+        overlay.backgroundColor = [UIColor clearColor];
+        overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                                   UIViewAutoresizingFlexibleHeight;
+        [board addSubview:overlay];
+    }
+    overlay.frame = board.bounds;
+    for (CALayer *sub in [overlay.layer.sublayers copy])
+        [sub removeFromSuperlayer];
+    if (!movesUCI.count) return;
+    BOOL flipped = CAPBoardIsFlipped();
+    CGFloat cellSize = board.bounds.size.width / 8.0;
+    CGColorRef arrowColor = CAPEngineArrowColor();
+    for (NSString *move in movesUCI) {
+        if (move.length < 4) continue;
+        int ff = [move characterAtIndex:0] - 'a';
+        int fr = [move characterAtIndex:1] - '1';
+        int tf = [move characterAtIndex:2] - 'a';
+        int tr = [move characterAtIndex:3] - '1';
+        if (ff < 0 || ff > 7 || fr < 0 || fr > 7 ||
+            tf < 0 || tf > 7 || tr < 0 || tr > 7) continue;
+        CGFloat fromX, fromY, toX, toY;
+        if (flipped) {
+            fromX = (7 - ff + 0.5) * cellSize;
+            fromY = (fr + 0.5) * cellSize;
+            toX = (7 - tf + 0.5) * cellSize;
+            toY = (tr + 0.5) * cellSize;
+        } else {
+            fromX = (ff + 0.5) * cellSize;
+            fromY = (7 - fr + 0.5) * cellSize;
+            toX = (tf + 0.5) * cellSize;
+            toY = (7 - tr + 0.5) * cellSize;
+        }
+        CGPathRef arrowPath = CAPCreateArrowPath(CGPointMake(fromX, fromY),
+                                                  CGPointMake(toX, toY), cellSize);
+        if (!arrowPath) continue;
+        CAShapeLayer *arrow = [CAShapeLayer layer];
+        arrow.path = arrowPath;
+        arrow.fillColor = arrowColor;
+        arrow.strokeColor = NULL;
+        arrow.opacity = 0.75;
+        [overlay.layer addSublayer:arrow];
+        CGPathRelease(arrowPath);
+    }
+    CAPUILog(@"[ARROWS-IND] Drew %lu arrow(s) on board overlay",
+             (unsigned long)movesUCI.count);
+}
+
+static void CAPClearOverlayArrows(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIView *board = CAPVisibleSwiftBoard();
+        if (!board) return;
+        UIView *overlay = [board viewWithTag:kCAPArrowOverlayTag];
+        if (overlay) {
+            for (CALayer *sub in [overlay.layer.sublayers copy])
+                [sub removeFromSuperlayer];
+        }
+    });
+}
+
+// === Independent engine analysis (runs when MSHookFunction on _EngineGo fails) ===
+static void CAPIndependentEngineAnalysis(void) {
+    if (!capSuppressChessDylib) return;
+    NSString *fen = CAPReadFENFromGameObject();
+    if (!fen) return;
+    NSString *key = CAPPositionKey(fen);
+    if (!key) return;
+    @synchronized (capInAppLogEntries) {
+        if ([key isEqualToString:capLastIndependentFEN]) return;
+        capLastIndependentFEN = [key copy];
+    }
+    CAPUILog(@"[DISPATCH-IND] engine=%@ fen=%.50s",
+             CAPEngineNameForGodVal([[NSUserDefaults standardUserDefaults]
+                                     integerForKey:kGodEngineKey]),
+             fen.UTF8String);
+    NSString *fenCopy = [fen copy];
+    dispatch_async(CAPEngineQueue(), ^{
+        const char *fenC = fenCopy.UTF8String;
+        if (!fenC || strnlen(fenC, 256) == 0) return;
+        NSInteger godVal = [[NSUserDefaults standardUserDefaults]
+                            integerForKey:kGodEngineKey];
+        int requestedElo = CAPRequestedStockfishElo();
+        std::string bestMove;
+        BOOL success = NO;
+        NSMutableArray<NSString *> *arrowMoves = [NSMutableArray new];
+
+        if (godVal == 5 || godVal == 4) {
+            BOOL useBlitz = (godVal == 4);
+            sqlite3_stmt *stmt = useBlitz ? blitzStmt : bulletStmt;
+            if (!stmt) {
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                    if (useBlitz) BlitzOpenDB(); else BulletOpenDB();
+                });
+            }
+            if (stmt) {
+                std::string epd = JB18FenToEPD(fenC);
+                std::vector<DBCandidate> cands;
+                if (CAPQuerySQLiteDB(stmt, epd.c_str(), cands) && !cands.empty()) {
+                    int total = 0;
+                    for (auto &c : cands) total += c.weight;
+                    int pick = arc4random_uniform(total);
+                    int cum = 0;
+                    for (auto &c : cands) {
+                        cum += c.weight;
+                        if (pick < cum && bestMove.empty()) bestMove = c.uci;
+                    }
+                    if (bestMove.empty()) bestMove = cands[0].uci;
+                    success = YES;
+                }
+            }
+            if (!success && CAPMaiaSession()) {
+                BOOL black = strstr(fenC, " b ") != nullptr;
+                CAPMaia3Result r = CAPMaia3DirectONNX(fenC, kMaia3RatingDefault);
+                for (int i = 0; i < r.count && i < 2; i++) {
+                    std::string uci = CAPMaia3DecodeIndex(r.indices[i], black);
+                    if (uci.size() >= 4) {
+                        [arrowMoves addObject:
+                         [NSString stringWithUTF8String:uci.c_str()]];
+                        if (bestMove.empty()) bestMove = uci;
+                    }
+                }
+                success = !bestMove.empty();
+            }
+        } else if (godVal == 3) {
+            BOOL black = strstr(fenC, " b ") != nullptr;
+            int rating = (int)[[NSUserDefaults standardUserDefaults]
+                               integerForKey:kMaia3RatingKey];
+            if (rating < 400) rating = kMaia3RatingDefault;
+            CAPMaia3Result r = CAPMaia3DirectONNX(fenC, rating);
+            for (int i = 0; i < r.count && i < 2; i++) {
+                std::string uci = CAPMaia3DecodeIndex(r.indices[i], black);
+                if (uci.size() >= 4) {
+                    [arrowMoves addObject:
+                     [NSString stringWithUTF8String:uci.c_str()]];
+                    if (bestMove.empty()) bestMove = uci;
+                }
+            }
+            success = !bestMove.empty();
+        } else if (godVal == 2) {
+            success = CAPExternalJB18Move(fenC, requestedElo, bestMove);
+        } else if (godVal == 1) {
+            success = CAPExternalEngineMove(NULL, fenC, NO, requestedElo, bestMove);
+        } else {
+            success = CAPExternalEngineMove(NULL, fenC, YES, requestedElo, bestMove);
+        }
+
+        if (success && bestMove.length() >= 4) {
+            NSString *moveStr = [NSString stringWithUTF8String:bestMove.c_str()];
+            CAPUILog(@"[RESULT-IND] bestmove=%@ engine=%@",
+                     moveStr, CAPEngineNameForGodVal(godVal));
+            CAPRememberMove(moveStr, fenCopy, CAPMoveSourceGod);
+            if (!arrowMoves.count)
+                [arrowMoves addObject:moveStr];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                CAPDrawArrowsOnBoard(arrowMoves);
+            });
+        } else {
+            CAPUILog(@"[RESULT-IND] no move found for engine=%@",
+                     CAPEngineNameForGodVal(godVal));
+        }
+    });
+}
+
 static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
                         uintptr_t arg3, EngineCallback callback) {
     NSInteger _dbg_gv = [[NSUserDefaults standardUserDefaults] integerForKey:kGodEngineKey];
@@ -7187,6 +7454,14 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
                             (CFAbsoluteTimeGetCurrent() - capAuditStart) * 1000.0);
                 capDrawingGeneration.store(request, std::memory_order_release);
                 forwarded(lines, lineCount);
+                NSMutableArray *arrMoves = [NSMutableArray new];
+                for (int ai = 0; ai < lineCount; ai++) {
+                    NSString *m = [NSString stringWithUTF8String:lines[ai].move];
+                    if (m.length >= 4) [arrMoves addObject:m];
+                }
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    CAPDrawArrowsOnBoard(arrMoves);
+                });
                 struct { EngineLine l[2]; } lc = {};
                 memcpy(lc.l, lines, sizeof(lc.l));
                 int countCopy = lineCount;
@@ -7227,10 +7502,16 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
                                 useBlitz ? @"blitz_fallback_maia3" : @"bullet_fallback_maia3",
                                 @(fblc.l[0].move), position,
                                 (CFAbsoluteTimeGetCurrent() - capAuditStart) * 1000.0);
+                    NSMutableArray *fbArr = [NSMutableArray new];
+                    for (int ai = 0; ai < fbCountCopy; ai++) {
+                        NSString *m = [NSString stringWithUTF8String:fblc.l[ai].move];
+                        if (m.length >= 4) [fbArr addObject:m];
+                    }
                     dispatch_async(dispatch_get_main_queue(), ^{
                         if (engineGeneration.load() != request) return;
                         capDrawingGeneration.store(request, std::memory_order_release);
                         fbFwdCopy(fblc.l, fbCountCopy);
+                        CAPDrawArrowsOnBoard(fbArr);
                     });
                 });
             } else {
@@ -7274,6 +7555,14 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
                         (CFAbsoluteTimeGetCurrent() - capAuditStart) * 1000.0);
             capDrawingGeneration.store(request, std::memory_order_release);
             forwarded(lines, r.count);
+            {
+                NSMutableArray *arrM = [NSMutableArray new];
+                for (int ai = 0; ai < r.count; ai++) {
+                    NSString *m = [NSString stringWithUTF8String:lines[ai].move];
+                    if (m.length >= 4) [arrM addObject:m];
+                }
+                dispatch_async(dispatch_get_main_queue(), ^{ CAPDrawArrowsOnBoard(arrM); });
+            }
             struct { EngineLine l[3]; } lc2 = {};
             memcpy(lc2.l, lines, sizeof(lc2.l));
             int countCopy2 = r.count;
@@ -7322,6 +7611,13 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
                         (CFAbsoluteTimeGetCurrent() - capAuditStart) * 1000.0);
             capDrawingGeneration.store(request, std::memory_order_release);
             forwarded(&result, 1);
+            {
+                NSString *m = [NSString stringWithUTF8String:result.move];
+                if (m.length >= 4)
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        CAPDrawArrowsOnBoard(@[m]);
+                    });
+            }
             EngineLine rCopy = result;
             EngineCallback fwdCopy = [forwarded copy];
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
@@ -7933,7 +8229,7 @@ static void CAPSetFillColor(CAShapeLayer *layer, SEL selector, CGColorRef color)
 %ctor {
     @autoreleasepool {
         capInAppLogEntries = [NSMutableArray new];
-        CAPUILog(@"loaded v3.0-CAP-CUSTOM (ChessAssistantPro)");
+        CAPUILog(@"loaded v4.0-CAP-INDEPENDENT (ChessAssistantPro)");
         CAPResolvePaths();
         HEMutex = new std::recursive_mutex();
         HEStats = new HEMath::Tracker();
@@ -7944,18 +8240,34 @@ static void CAPSetFillColor(CAShapeLayer *layer, SEL selector, CGColorRef color)
         if (modelClass) MSHookMessageEx(modelClass, @selector(predictionFromFeatures:error:),
                                         (IMP)CAPModifiedPredict, (IMP *)&originalPredict);
         void *maia = dlsym(RTLD_DEFAULT, "MaiaGo");
-        if (maia) MSHookFunction(maia, (void *)CAPMaiaGo, (void **)&originalMaiaGo);
-        else CAPDiscLog(@"WARNING: MaiaGo symbol NOT FOUND — hook not installed");
+        if (maia) {
+            MSHookFunction(maia, (void *)CAPMaiaGo, (void **)&originalMaiaGo);
+            uint32_t maiaInsn = 0;
+            memcpy(&maiaInsn, maia, sizeof(maiaInsn));
+            capMaiaHookVerified = ((maiaInsn & 0xFC000000) == 0x14000000);
+        } else {
+            CAPDiscLog(@"WARNING: MaiaGo symbol NOT FOUND — hook not installed");
+        }
         void *engine = dlsym(RTLD_DEFAULT, "EngineGo");
-        if (engine) MSHookFunction(engine, (void *)CAPEngineGo, (void **)&originalEngineGo);
-        else CAPDiscLog(@"WARNING: EngineGo symbol NOT FOUND — hook not installed");
+        if (engine) {
+            MSHookFunction(engine, (void *)CAPEngineGo, (void **)&originalEngineGo);
+            uint32_t engInsn = 0;
+            memcpy(&engInsn, engine, sizeof(engInsn));
+            capEngineHookVerified = ((engInsn & 0xFC000000) == 0x14000000);
+        } else {
+            CAPDiscLog(@"WARNING: EngineGo symbol NOT FOUND — hook not installed");
+        }
         NSInteger _startGodVal = [[NSUserDefaults standardUserDefaults] integerForKey:kGodEngineKey];
-        CAPUILog(@"[HOOK] EngineGo=%p hooked=%@ MaiaGo=%p hooked=%@ engine=%@ (godVal=%ld)",
-                   engine, engine ? @"YES" : @"NO",
-                   maia, maia ? @"YES" : @"NO",
+        CAPUILog(@"[HOOK] EngineGo=%p verified=%@ MaiaGo=%p verified=%@ engine=%@ (godVal=%ld)",
+                   engine, capEngineHookVerified ? @"YES" : @"FAIL",
+                   maia, capMaiaHookVerified ? @"YES" : @"FAIL",
                    CAPEngineNameForGodVal(_startGodVal), (long)_startGodVal);
-        CAPDiscLog(@"HOOKS INSTALLED: Maia=%p Engine=%p originalEngineGo=%p engine=%@ (godVal=%ld)",
-                   maia, engine, (void *)originalEngineGo,
+        if (!capEngineHookVerified)
+            CAPUILog(@"[HOOK] MSHookFunction FAILED on EngineGo — using independent engine loop");
+        CAPDiscLog(@"HOOKS INSTALLED: Maia=%p(%@) Engine=%p(%@) originalEngineGo=%p engine=%@ (godVal=%ld)",
+                   maia, capMaiaHookVerified ? @"OK" : @"FAIL",
+                   engine, capEngineHookVerified ? @"OK" : @"FAIL",
+                   (void *)originalEngineGo,
                    CAPEngineNameForGodVal(_startGodVal), (long)_startGodVal);
         BOOL chessDylibPresent = NO;
         for (uint32_t i = 0; i < _dyld_image_count(); i++) {
@@ -8001,13 +8313,13 @@ static void CAPSetFillColor(CAShapeLayer *layer, SEL selector, CGColorRef color)
         CAPHookChessDylibClasses();
         CAPRehookBoardViews();
         CAPHookCHLiveGame();
-        // Data-flow hooks REMOVED: Capstone disassembly confirms _EngineGo (2 callers
-        // at 0x5c0e4, 0x5c434) and _MaiaGo (1 caller at 0x5d3c4) are the ONLY SF16
-        // evaluation dispatch entry points. No Stockfish::Thread::search caller bypasses
-        // them. The 48 passthrough hooks risked breaking Chess.app's game/VC/board classes.
-        // CAPInstallComprehensiveDataFlowBlocking();
+        // _EngineGo is an EXPORTED API symbol. Chess.dylib's internal NSTimer block
+        // calls the UCI function (0x603a0) directly, bypassing _EngineGo. MSHookFunction
+        // on _EngineGo hooks a function that is NEVER called by Chess.dylib itself.
+        // Additionally, MSHookFunction may silently fail on jailed (sideloaded) devices
+        // because __TEXT pages cannot be made writable without a jailbreak.
+        // The independent engine loop (CAPIndependentEngineAnalysis) handles both cases.
         CAPHookNSTimerCreation();
-        // Don't neuter — we need Chess.dylib's pipeline active so EngineGo gets called
         Class shapeForPath = objc_getClass("CAShapeLayer");
         if (shapeForPath) {
             MSHookMessageEx(shapeForPath, @selector(setPath:), (IMP)CAPSetPath,
@@ -8021,7 +8333,22 @@ static void CAPSetFillColor(CAShapeLayer *layer, SEL selector, CGColorRef color)
                  capSuppressChessDylib ? @"OFF (suppressed)" : @"ON");
         CAPUILog(@"Active engine: %@ (godVal=%ld)",
                  CAPEngineNameForGodVal(_startGodVal), (long)_startGodVal);
-        CAPDiscLog(@"[CAP-SF16] Startup: SF16+Maia3 %@, %d data-flow hooks + timers + neutering",
-                   capSuppressChessDylib ? @"DISABLED" : @"ENABLED", capDFHookIdx);
+        if (!capEngineHookVerified) {
+            CAPUILog(@"[INDEPENDENT] Starting independent engine fallback timer (2s)");
+            static dispatch_source_t indTimer = dispatch_source_create(
+                DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+            dispatch_source_set_timer(indTimer,
+                dispatch_time(DISPATCH_TIME_NOW, 3ull * NSEC_PER_SEC),
+                2ull * NSEC_PER_SEC, 500ull * NSEC_PER_MSEC);
+            dispatch_source_set_event_handler(indTimer, ^{
+                if (!capSuppressChessDylib) return;
+                CAPIndependentEngineAnalysis();
+            });
+            dispatch_resume(indTimer);
+        }
+        CAPDiscLog(@"[CAP-SF16] Startup: SF16+Maia3 %@, EngineHook=%@, %d data-flow hooks",
+                   capSuppressChessDylib ? @"DISABLED" : @"ENABLED",
+                   capEngineHookVerified ? @"VERIFIED" : @"FAILED-using-independent",
+                   capDFHookIdx);
     }
 }

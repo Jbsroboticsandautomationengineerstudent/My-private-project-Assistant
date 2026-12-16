@@ -411,24 +411,28 @@ static id capHookedPrediction(id self, SEL _cmd, id<MLFeatureProvider> features,
             cands[0].isReflex = true;
         }
 
-        // ---- Layers 3,4,12,13 would require running CoreML on opponent positions ----
-        // We do 2-ply lookahead ONLY if we have budget and it's not a reflex move.
-        double budget = 0.130; // 130ms wall clock
-        double elapsed = CACurrentMediaTime() - wallStart;
-        bool did2Ply = false;
-
-        if (!isReflexMove && elapsed < budget && cands.size() > 0) {
-            // For 2-ply: we would need the actual board position to generate legal moves
-            // and step the board. Since we only have the tensor (not the FEN), we skip
-            // full 2-ply for now and use the value head as a proxy.
-            // In the future, FEN can be extracted from the game object.
-
-            // Simple value-based ordering: use V_now as baseline
-            for (auto &c : cands) {
-                c.EV = V_now; // Baseline from pass 1
-                c.EV_worst = V_now;
+        // ---- Layer 12: Surprise shock detection ----
+        if (capGameState.plyCount >= 4) {
+            float valDrop = capGameState.prevSelfValue - V_now;
+            if (valDrop >= 0.15f) {
+                capGameState.surpriseShockMovesRemaining = 2;
             }
-            did2Ply = false;
+        }
+
+        // ---- Layer 13: Opponent accuracy EMA update ----
+        if (capGameState.plyCount >= 2) {
+            float expectedSwing = capGameState.prevExpectedValue - V_now;
+            float normAcc = 1.0f - fminf(1.0f, fmaxf(0.0f, fabsf(expectedSwing) * 3.0f));
+            capGameState.opponentAccuracyEMA =
+                0.85f * capGameState.opponentAccuracyEMA + 0.15f * normAcc;
+        }
+
+        // ---- Layers 3/4: Per-candidate EV via pass1/pass2 differential ----
+        for (auto &c : cands) {
+            float logitGain = ml2[c.idx] - ml1[c.idx];
+            c.EV = V_now + logitGain * 0.008f;
+            c.EV = fminf(0.99f, fmaxf(0.01f, c.EV));
+            c.EV_worst = c.EV - (1.0f - capGameState.opponentAccuracyEMA) * 0.04f;
         }
 
         // ---- Layer 8/10/14: Dynamic Grace Zone (blunder damping) ----
@@ -453,8 +457,26 @@ static id capHookedPrediction(id self, SEL _cmd, id<MLFeatureProvider> features,
             c.z_final = c.z - lambda_state * excessLoss + c.humanNudge;
         }
 
-        // ---- Layer 15/16: Plan Continuity & Draw Awareness ----
-        // (Requires FEN/board state — skipped when only tensor available)
+        // ---- Layer 15: Plan continuity (boost same destination square) ----
+        if (capGameState.lastOurMoveTo != 255) {
+            for (auto &c : cands) {
+                int toSq = c.idx % 64;
+                int fromSq = (c.idx < 4096) ? (c.idx / 64) : -1;
+                if (toSq == capGameState.lastOurMoveTo ||
+                    fromSq == (int)capGameState.lastOurMoveTo) {
+                    c.z_final += 0.15f;
+                }
+            }
+        }
+
+        // ---- Layer 16: Draw awareness (repetition avoidance) ----
+        int repCount = 0;
+        if (capGameState.seenBoardHashes.count(boardHash)) repCount++;
+        if (repCount > 0 && V_now > 0.52f) {
+            for (auto &c : cands) c.z_final -= 0.3f * repCount;
+        } else if (repCount > 0 && V_now < 0.40f) {
+            for (auto &c : cands) c.z_final += 0.15f * repCount;
+        }
 
         // ---- Layer 6: Temperature ----
         float H = 0;
@@ -469,9 +491,11 @@ static id capHookedPrediction(id self, SEL _cmd, id<MLFeatureProvider> features,
         float T_base = 0.84f - fminf(0.24f, eloScale * 0.24f); // 0.84 at 1000, 0.60 at 2400+
         float shockBump = (capGameState.surpriseShockMovesRemaining > 0) ? 0.11f : 0.0f;
         float clockBump = (capGameState.moveIntervalEMA < 2.2) ? 0.07f : 0.0f;
+        float repTighten = (repCount > 0 && V_now > 0.52f) ? 0.12f : 0.0f;
         float focusTighten = (capGameState.punishActive ? 0.14f : 0.0f)
                            + (capGameState.lockInMovesRemaining > 0 ? 0.09f : 0.0f)
-                           + (V_now >= 0.68f ? 0.06f : 0.0f);
+                           + (V_now >= 0.68f ? 0.06f : 0.0f)
+                           + repTighten;
         float T = fminf(1.12f, fmaxf(0.50f,
             T_base + 0.20f * fminf(1.0f, H / 2.2f) + shockBump + clockBump - focusTighten));
 
@@ -544,7 +568,11 @@ static id capHookedPrediction(id self, SEL _cmd, id<MLFeatureProvider> features,
         capGameState.plyCount++;
         capGameState.prevSelfValue = V_now;
         if (picks[0] >= 0 && picks[0] < (int)cands.size()) {
+            int pickedMoveIdx = cands[picks[0]].idx;
             capGameState.prevExpectedValue = cands[picks[0]].EV;
+            capGameState.lastOurMoveFrom = (pickedMoveIdx < 4096)
+                ? (uint8_t)(pickedMoveIdx / 64) : 255;
+            capGameState.lastOurMoveTo = (uint8_t)(pickedMoveIdx % 64);
         }
         if (capGameState.lockInMovesRemaining > 0) capGameState.lockInMovesRemaining--;
         if (capGameState.surpriseShockMovesRemaining > 0) capGameState.surpriseShockMovesRemaining--;

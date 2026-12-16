@@ -65,9 +65,6 @@ jobs:
             TOOLCHAIN_URL="https://github.com/kabiroberai/swift-toolchain-linux/releases/download/v2.3.0/swift-5.8-ubuntu22.04.tar.xz"
           fi
           echo "   Toolchain URL: $TOOLCHAIN_URL"
-          # Tarball layout: <top>/iphone/ and <top>/host/
-          # iphone/bin/clang++ is a symlink to ../../host/bin/clang++,
-          # so both subtrees must be extracted.
           TC_TMP=$(mktemp -d)
           if [[ "$TOOLCHAIN_URL" == *.zst ]]; then
             curl -fsSL -L "$TOOLCHAIN_URL" | zstd -d | tar xf - -C "$TC_TMP" --strip-components=1
@@ -112,25 +109,25 @@ jobs:
           chmod +x "$THEOS/bin/ldid" 2>/dev/null || true
           echo "==> clang++:"
           "$THEOS/toolchain/linux/iphone/bin/clang++" --version 2>&1 | head -2
-          echo "==> ld, ar, nm, install_name_tool:"
-          ls -la "$THEOS/toolchain/linux/iphone/bin/"/{ld,ar,nm,install_name_tool} 2>/dev/null || echo "some tools missing"
           echo "==> SDK:"
           ls -d "$THEOS"/sdks/iPhoneOS*.sdk
-
-      - name: Cache engine sources and networks
-        uses: actions/cache@v4
-        with:
-          path: |
-            ChessAssistantPro/.asset-cache
-            ChessAssistantPro/.build-sources
-          key: assets-v4-${{ hashFiles('ChessAssistantPro/prepare_assets.py', 'ChessAssistantPro/build_stockfish19.sh', 'ChessAssistantPro/build_triumviratus.sh') }}
-          restore-keys: |
-            assets-v4-
 
       - name: Build package
         working-directory: ./ChessAssistantPro
         run: |
           make clean package FINALPACKAGE=1
+
+      - name: Verify deb size (must be under 1 MB)
+        working-directory: ./ChessAssistantPro
+        run: |
+          DEB=$(ls packages/*.deb | head -1)
+          SIZE=$(stat --format=%s "$DEB")
+          echo "Built deb: $DEB ($SIZE bytes)"
+          if [ "$SIZE" -gt 1048576 ]; then
+            echo "ERROR: .deb exceeds 1 MB ($SIZE bytes)"
+            exit 1
+          fi
+          echo "OK: .deb is under 1 MB"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

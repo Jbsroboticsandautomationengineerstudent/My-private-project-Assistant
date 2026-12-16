@@ -7,17 +7,15 @@ __pycache__/
 *.pyc
 *.deb
 
-# Large DB files (>100MB) must NOT be committed — deployed via Sideloadly File Sharing
+# Large DB files must NOT be committed
 *.sqlite
 *.sqlite.gz
 
-# Layout: only track the directory structure and small data files
-layout/*
-!layout/Library/
-layout/Library/*
-!layout/Library/Application Support/
-layout/Library/Application Support/*
-!layout/Library/Application Support/ChessAssistantPro/
-layout/Library/Application Support/ChessAssistantPro/*
-!layout/Library/Application Support/ChessAssistantPro/.gitkeep
-!layout/Library/Application Support/ChessAssistantPro/nn-consilium-plebis.nnue
+# NNUE network files (no longer used)
+*.nnue
+
+# ONNX model files
+*.onnx
+
+# Layout staging (auto-generated)
+layout/

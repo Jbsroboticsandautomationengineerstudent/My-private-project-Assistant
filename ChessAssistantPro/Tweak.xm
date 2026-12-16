@@ -99,6 +99,9 @@ static void CAPStderrLog(NSString *format, ...) {
     fflush(stderr);
 }
 
+static NSMutableArray<NSString *> *capInAppLogEntries = nil;
+static const NSUInteger kCAPMaxLogEntries = 200;
+
 static void CAPUILog(NSString *format, ...) __attribute__((format(__NSString__, 1, 2)));
 static void CAPUILog(NSString *format, ...) {
     va_list args;
@@ -108,9 +111,16 @@ static void CAPUILog(NSString *format, ...) {
     NSDateFormatter *df = [[NSDateFormatter alloc] init];
     [df setDateFormat:@"HH:mm:ss"];
     NSString *ts = [df stringFromDate:[NSDate date]];
-    fprintf(stderr, "[%s] %s\n", ts.UTF8String, message.UTF8String);
+    NSString *entry = [NSString stringWithFormat:@"[%@] %@", ts, message];
+    fprintf(stderr, "%s\n", entry.UTF8String);
     fflush(stderr);
     NSLog(@"%@", message);
+    @synchronized(capInAppLogEntries) {
+        if (!capInAppLogEntries) capInAppLogEntries = [NSMutableArray new];
+        [capInAppLogEntries addObject:entry];
+        while (capInAppLogEntries.count > kCAPMaxLogEntries)
+            [capInAppLogEntries removeObjectAtIndex:0];
+    }
 }
 
 static void CAPDiscLog(NSString *format, ...) {
@@ -7048,7 +7058,11 @@ static std::string CAPMaia3DecodeIndex(int idx, BOOL blackToMove) {
 static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
                         uintptr_t arg3, EngineCallback callback) {
     NSInteger _dbg_gv = [[NSUserDefaults standardUserDefaults] integerForKey:kGodEngineKey];
-    CAPUILog(@"engine: %@ evaluating position", CAPEngineNameForGodVal(_dbg_gv));
+    NSString *_dbg_name = CAPEngineNameForGodVal(_dbg_gv);
+    CAPUILog(@"[DISPATCH] engine=%@ (godVal=%ld) sf16=%@ fen=%.60s",
+             _dbg_name, (long)_dbg_gv,
+             capSuppressChessDylib ? @"OFF" : @"ON",
+             fen ? fen : "(null)");
     CAPDiscLog(@">>> CAPEngineGo CALLED engine=%@ (godVal=%ld) suppress=%d fen=%s",
                CAPEngineNameForGodVal(_dbg_gv), (long)_dbg_gv, capSuppressChessDylib,
                fen ? fen : "(null)");
@@ -7057,7 +7071,7 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
         return;
     }
     if (!capSuppressChessDylib) {
-        CAPDiscLog(@">>> SF16 explicitly enabled — passing through to Chess.dylib");
+        CAPUILog(@"[SF16] passthrough (SF16 enabled)");
         CAPAuditLog(@"SF16", @"chess_dylib_passthrough", nil, nil, 0);
         originalEngineGo(fen, arg1, arg2, arg3, callback);
         return;
@@ -7172,7 +7186,9 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
                 CAPDiscLog(@"[%s] Found move [%s] (picked from %d candidates, weight %d/%d = %d%%)",
                       tag, chosenMove.c_str(), (int)cands.size(),
                       lines[0].value, 100, lines[0].value);
-                CAPUILog(@"suggest: %s %s (from %d candidates)", tag, chosenMove.c_str(), (int)cands.size());
+                CAPUILog(@"[%s] suggest: %s (from %d candidates)", tag, chosenMove.c_str(), (int)cands.size());
+                CAPUILog(@"[DRAW] rendering %d arrows: %s%s%s", lineCount, chosenMove.c_str(),
+                         lineCount > 1 ? ", " : "", lineCount > 1 ? cands[1].uci.c_str() : "");
                 CAPDiscLog(@">>> MOVE DELIVERED BY %s: %s", tag, chosenMove.c_str());
                 CAPAuditLog(CAPEngineNameForGodVal(godVal), useBlitz ? @"blitz_db" : @"bullet_db",
                             @(chosenMove.c_str()), position,
@@ -7633,6 +7649,73 @@ static void CAPApplyDBEngineVisibility(id panel) {
     }
 }
 
+static char kCAPDebugLogBtnKey;
+
+static void CAPShowDebugLog(UIView *fromView) {
+    UIViewController *presenter = fromView.window.rootViewController;
+    while (presenter.presentedViewController) presenter = presenter.presentedViewController;
+    if (!presenter) return;
+    NSString *text;
+    @synchronized(capInAppLogEntries) {
+        text = capInAppLogEntries.count > 0
+            ? [capInAppLogEntries componentsJoinedByString:@"\n"]
+            : @"(no log entries yet)";
+    }
+    UIViewController *logVC = [[UIViewController alloc] init];
+    logVC.title = @"CAP Debug Log";
+    logVC.view.backgroundColor = [UIColor blackColor];
+    UITextView *tv = [[UITextView alloc] initWithFrame:logVC.view.bounds];
+    tv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    tv.backgroundColor = [UIColor blackColor];
+    tv.textColor = [UIColor greenColor];
+    tv.font = [UIFont fontWithName:@"Menlo" size:11];
+    tv.editable = NO;
+    tv.text = text;
+    [logVC.view addSubview:tv];
+    logVC.navigationItem.rightBarButtonItems = @[
+        [[UIBarButtonItem alloc] initWithTitle:@"Close" style:UIBarButtonItemStyleDone
+            target:presenter action:@selector(dismissViewControllerAnimated:completion:)],
+        [[UIBarButtonItem alloc] initWithTitle:@"Copy" style:UIBarButtonItemStylePlain
+            target:nil action:nil]
+    ];
+    logVC.navigationItem.rightBarButtonItems[1].target = logVC;
+    __weak UITextView *weakTV = tv;
+    objc_setAssociatedObject(logVC, "capTV", tv, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:logVC];
+    nav.modalPresentationStyle = UIModalPresentationPageSheet;
+    [presenter presentViewController:nav animated:YES completion:^{
+        [weakTV scrollRangeToVisible:NSMakeRange(weakTV.text.length - 1, 1)];
+    }];
+}
+
+static void CAPInsertDebugLogButton(id panel) {
+    if (![panel isKindOfClass:UIView.class]) return;
+    UIButton *existing = objc_getAssociatedObject(panel, &kCAPDebugLogBtnKey);
+    if ([existing isDescendantOfView:(UIView *)panel]) return;
+    UIButton *pause = CAPFindPauseButton((UIView *)panel);
+    if (!pause) return;
+    UIView *child = pause;
+    UIStackView *stack = nil;
+    while (child.superview) {
+        UIView *parent = child.superview;
+        if ([parent isKindOfClass:UIStackView.class] &&
+            [((UIStackView *)parent).arrangedSubviews containsObject:child]) {
+            stack = (UIStackView *)parent;
+            break;
+        }
+        child = parent;
+    }
+    if (!stack) return;
+    NSUInteger idx = [stack.arrangedSubviews indexOfObject:child];
+    if (idx == NSNotFound) return;
+    UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [btn setTitle:@"Debug Log" forState:UIControlStateNormal];
+    btn.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightMedium];
+    [btn addTarget:panel action:@selector(cap_showDebugLog) forControlEvents:UIControlEventTouchUpInside];
+    [stack insertArrangedSubview:btn atIndex:idx + 1];
+    objc_setAssociatedObject(panel, &kCAPDebugLogBtnKey, btn, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
 %hook CHSettingsPanel
 - (void)build {
     %orig;
@@ -7641,6 +7724,7 @@ static void CAPApplyDBEngineVisibility(id panel) {
     CAPInsertStockfishSkill(self);
     CAPInsertWinEveryGame(self);
     CAPInsertSF16MaiaToggle(self);
+    CAPInsertDebugLogButton(self);
     CAPInstallDumpGesture(self);
     CAPApplyDBEngineVisibility(self);
 }
@@ -7651,6 +7735,7 @@ static void CAPApplyDBEngineVisibility(id panel) {
     CAPInsertStockfishSkill(self);
     CAPInsertWinEveryGame(self);
     CAPInsertSF16MaiaToggle(self);
+    CAPInsertDebugLogButton(self);
     CAPInstallDumpGesture(self);
     CAPApplyDBEngineVisibility(self);
 }
@@ -7690,6 +7775,10 @@ static void CAPApplyDBEngineVisibility(id panel) {
     [alert addAction:[UIAlertAction actionWithTitle:@"OK"
         style:UIAlertActionStyleDefault handler:nil]];
     [presenter presentViewController:alert animated:YES completion:nil];
+}
+%new
+- (void)cap_showDebugLog {
+    CAPShowDebugLog((UIView *)self);
 }
 %new
 - (void)cap_dumpLongPress:(UILongPressGestureRecognizer *)gesture {
@@ -7867,8 +7956,8 @@ static void CAPSetFillColor(CAShapeLayer *layer, SEL selector, CGColorRef color)
 
 %ctor {
     @autoreleasepool {
-        fprintf(stderr, "[CAP] ChessAssistantPro dylib loaded\n");
-        fflush(stderr);
+        capInAppLogEntries = [NSMutableArray new];
+        CAPUILog(@"loaded v3.0-CAP-CUSTOM (ChessAssistantPro)");
         CAPResolvePaths();
         HEMutex = new std::recursive_mutex();
         HEStats = new HEMath::Tracker();
@@ -7885,9 +7974,22 @@ static void CAPSetFillColor(CAShapeLayer *layer, SEL selector, CGColorRef color)
         if (engine) MSHookFunction(engine, (void *)CAPEngineGo, (void **)&originalEngineGo);
         else CAPDiscLog(@"WARNING: EngineGo symbol NOT FOUND — hook not installed");
         NSInteger _startGodVal = [[NSUserDefaults standardUserDefaults] integerForKey:kGodEngineKey];
+        CAPUILog(@"HOOKS INSTALLED: Maia=%p Engine=%p engine=%@ (godVal=%ld)",
+                   maia, engine,
+                   CAPEngineNameForGodVal(_startGodVal), (long)_startGodVal);
         CAPDiscLog(@"HOOKS INSTALLED: Maia=%p Engine=%p originalEngineGo=%p engine=%@ (godVal=%ld)",
                    maia, engine, (void *)originalEngineGo,
                    CAPEngineNameForGodVal(_startGodVal), (long)_startGodVal);
+        BOOL oldChessDylibPresent = NO;
+        for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+            const char *name = _dyld_get_image_name(i);
+            if (name && strstr(name, "/Chess.dylib")) {
+                oldChessDylibPresent = YES;
+                CAPUILog(@"WARNING: Old Chess.dylib v2.3 detected at %s — use a CLEAN base IPA!", name);
+                break;
+            }
+        }
+        if (!oldChessDylibPresent) CAPUILog(@"Clean IPA — no conflicting Chess.dylib");
         Class swiftBoard = NSClassFromString(@"_TtC15SwiftChessBoard10ChessBoard");
         if (swiftBoard) {
             Method layout = class_getInstanceMethod(swiftBoard, @selector(layoutSubviews));

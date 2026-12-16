@@ -66,7 +66,6 @@ static NSString *capLastOutgoingMove = nil;
 static BOOL capSuppressChessDylib = YES;
 static std::atomic<uint64_t> capDrawingGeneration{0};
 static std::atomic<uint64_t> engineGeneration{0};
-static std::atomic<bool> capArrowPermit{false};
 
 static NSString *CAPEngineNameForGodVal(NSInteger godVal) {
     switch (godVal) {
@@ -612,29 +611,25 @@ static void CAPApplyNeutering(BOOL suppress) {
     }
 }
 
-// === Block Chess.dylib's CAShapeLayer setPath: / setHidden: ===
+// === CAShapeLayer arrow passthrough ===
+// Since _EngineGo and _MaiaGo are BOTH hooked and originalEngineGo/originalMaiaGo
+// are NEVER called when capSuppressChessDylib==YES, Chess.dylib can ONLY draw
+// arrows for moves WE pass into forwarded(lines, count). No blocking needed.
 static BOOL CAPOriginalArrowCaller(void *caller);
 typedef void (*CAPSetPathIMP)(CAShapeLayer *, SEL, CGPathRef);
 static CAPSetPathIMP originalSetPath = nullptr;
 static void CAPSetPath(CAShapeLayer *layer, SEL selector, CGPathRef path) {
-    if (CAPOriginalArrowCaller(__builtin_return_address(0))) {
-        if (capSuppressChessDylib) {
-            if (capArrowPermit.load(std::memory_order_acquire)) {
-                layer.hidden = NO;
-                layer.opacity = 1.0;
-            } else {
-                return;
-            }
-        }
+    if (capSuppressChessDylib && CAPOriginalArrowCaller(__builtin_return_address(0))) {
+        layer.hidden = NO;
+        layer.opacity = 1.0;
     }
     originalSetPath(layer, selector, path);
 }
 typedef void (*CAPSetHiddenIMP)(CAShapeLayer *, SEL, BOOL);
 static CAPSetHiddenIMP originalSetHidden = nullptr;
 static void CAPSetHidden(CAShapeLayer *layer, SEL selector, BOOL hidden) {
-    if (hidden && capSuppressChessDylib && layer.path &&
-        CAPOriginalArrowCaller(__builtin_return_address(0))) {
-        if (!capArrowPermit.load(std::memory_order_acquire)) return;
+    if (hidden && capSuppressChessDylib && CAPOriginalArrowCaller(__builtin_return_address(0))) {
+        hidden = NO;
     }
     originalSetHidden(layer, selector, hidden);
 }
@@ -7075,7 +7070,6 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
     }
     CFAbsoluteTime capAuditStart = CFAbsoluteTimeGetCurrent();
     uint64_t request = engineGeneration.fetch_add(1) + 1;
-    capArrowPermit.store(false, std::memory_order_release);
     size_t length = fen ? strnlen(fen, 256) : 0;
     NSString *position = length > 0 && length < 256 ?
         [[NSString alloc] initWithBytes:fen length:length encoding:NSUTF8StringEncoding] : nil;
@@ -7096,7 +7090,6 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
     if (length == 0 || length >= 256 || strpbrk(fen, "\r\n")) {
         if (godVal == 4 || godVal == 5) return;
         if (capSuppressChessDylib) return;
-        capArrowPermit.store(true, std::memory_order_release);
         capDrawingGeneration.store(request, std::memory_order_release);
         originalEngineGo(fen, arg1, arg2, arg3, forwarded);
         return;
@@ -7128,7 +7121,6 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
     if (!position) {
         if (useBlitz || useBullet) return;
         if (capSuppressChessDylib) return;
-        capArrowPermit.store(true, std::memory_order_release);
         capDrawingGeneration.store(request, std::memory_order_release);
         originalEngineGo(fen, arg1, arg2, arg3, forwarded);
         return;
@@ -7193,7 +7185,6 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
                 CAPAuditLog(CAPEngineNameForGodVal(godVal), useBlitz ? @"blitz_db" : @"bullet_db",
                             @(chosenMove.c_str()), position,
                             (CFAbsoluteTimeGetCurrent() - capAuditStart) * 1000.0);
-                capArrowPermit.store(true, std::memory_order_release);
                 capDrawingGeneration.store(request, std::memory_order_release);
                 forwarded(lines, lineCount);
                 struct { EngineLine l[2]; } lc = {};
@@ -7203,7 +7194,6 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
                                dispatch_get_main_queue(), ^{
                     if (engineGeneration.load() != request) return;
-                    capArrowPermit.store(true, std::memory_order_release);
                     capDrawingGeneration.store(request, std::memory_order_release);
                     fwdCopy(lc.l, countCopy);
                 });
@@ -7239,7 +7229,6 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
                                 (CFAbsoluteTimeGetCurrent() - capAuditStart) * 1000.0);
                     dispatch_async(dispatch_get_main_queue(), ^{
                         if (engineGeneration.load() != request) return;
-                        capArrowPermit.store(true, std::memory_order_release);
                         capDrawingGeneration.store(request, std::memory_order_release);
                         fbFwdCopy(fblc.l, fbCountCopy);
                     });
@@ -7283,7 +7272,6 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
             CAPDiscLog(@">>> MOVE DELIVERED BY MAIA3: %s", r.count > 0 ? lines[0].move : "-");
             CAPAuditLog(@"Maia3", @"maia3_onnx", @(lines[0].move), position,
                         (CFAbsoluteTimeGetCurrent() - capAuditStart) * 1000.0);
-            capArrowPermit.store(true, std::memory_order_release);
             capDrawingGeneration.store(request, std::memory_order_release);
             forwarded(lines, r.count);
             struct { EngineLine l[3]; } lc2 = {};
@@ -7293,7 +7281,6 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
                 if (engineGeneration.load() != request) return;
-                capArrowPermit.store(true, std::memory_order_release);
                 capDrawingGeneration.store(request, std::memory_order_release);
                 fwdCopy2(lc2.l, countCopy2);
             });
@@ -7333,7 +7320,6 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
             CAPDiscLog(@">>> MOVE DELIVERED BY %s: %s", eName, move.c_str());
             CAPAuditLog(@(eName), @(eName), @(move.c_str()), position,
                         (CFAbsoluteTimeGetCurrent() - capAuditStart) * 1000.0);
-            capArrowPermit.store(true, std::memory_order_release);
             capDrawingGeneration.store(request, std::memory_order_release);
             forwarded(&result, 1);
             EngineLine rCopy = result;
@@ -7341,7 +7327,6 @@ static void CAPEngineGo(const char *fen, uintptr_t arg1, uintptr_t arg2,
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
                 if (engineGeneration.load() != request) return;
-                capArrowPermit.store(true, std::memory_order_release);
                 capDrawingGeneration.store(request, std::memory_order_release);
                 fwdCopy(&rCopy, 1);
             });
@@ -7763,7 +7748,6 @@ static void CAPInsertDebugLogButton(id panel) {
     if (egv != 4 && egv != 5) CAPSyncOriginalEloGlobal(elo);
     CAPSetEloPanelLabels(self, elo);
     CAPUpdateStockfishSkillUI(self, elo);
-    capArrowPermit.store(false, std::memory_order_release);
     engineGeneration.fetch_add(1);
 
     lastScheduledFEN = nil;
@@ -7844,7 +7828,6 @@ static void CAPInsertDebugLogButton(id panel) {
     lastPlayedFEN = nil;
     cachedGodMove = cachedGodFEN = nil;
     cachedGodChoice = -1;
-    capArrowPermit.store(false, std::memory_order_release);
     engineGeneration.fetch_add(1);
     CAPUILog(@"Engine changed → %@", CAPEngineNameForGodVal(sender.selectedSegmentIndex));
     CAPDiscLog(@"[ChessAssistantPro] Engine changed → %@ (godVal=%ld)%s",
@@ -7870,7 +7853,6 @@ static void CAPInsertDebugLogButton(id panel) {
     [[NSUserDefaults standardUserDefaults] setInteger:rating forKey:kMaia3RatingKey];
     UILabel *label = objc_getAssociatedObject(self, &kMaia3RatingLabelKey);
     if (label) label.text = [NSString stringWithFormat:@"Maia Rating: %d", rating];
-    capArrowPermit.store(false, std::memory_order_release);
     engineGeneration.fetch_add(1);
 
     lastScheduledFEN = nil;
@@ -7930,31 +7912,19 @@ static CGColorRef CAPEngineArrowColor(void) {
     return [UIColor colorWithRed:25.0/255.0 green:25.0/255.0 blue:112.0/255.0 alpha:1].CGColor;
 }
 static void CAPSetStrokeColor(CAShapeLayer *layer, SEL selector, CGColorRef color) {
-    if (CAPOriginalArrowCaller(__builtin_return_address(0))) {
-        if (capSuppressChessDylib) {
-            if (capArrowPermit.load(std::memory_order_acquire)) {
-                layer.hidden = NO;
-                layer.opacity = 1.0;
-                originalStrokeColor(layer, selector, CAPEngineArrowColor());
-            }
-            return;
-        }
-        originalStrokeColor(layer, selector, color);
+    if (capSuppressChessDylib && CAPOriginalArrowCaller(__builtin_return_address(0))) {
+        layer.hidden = NO;
+        layer.opacity = 1.0;
+        originalStrokeColor(layer, selector, CAPEngineArrowColor());
         return;
     }
     originalStrokeColor(layer, selector, color);
 }
 static void CAPSetFillColor(CAShapeLayer *layer, SEL selector, CGColorRef color) {
-    if (CAPOriginalArrowCaller(__builtin_return_address(0))) {
-        if (capSuppressChessDylib) {
-            if (capArrowPermit.load(std::memory_order_acquire)) {
-                layer.hidden = NO;
-                layer.opacity = 1.0;
-                originalFillColor(layer, selector, CAPEngineArrowColor());
-            }
-            return;
-        }
-        originalFillColor(layer, selector, color);
+    if (capSuppressChessDylib && CAPOriginalArrowCaller(__builtin_return_address(0))) {
+        layer.hidden = NO;
+        layer.opacity = 1.0;
+        originalFillColor(layer, selector, CAPEngineArrowColor());
         return;
     }
     originalFillColor(layer, selector, color);

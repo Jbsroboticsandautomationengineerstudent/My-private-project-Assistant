@@ -1,16 +1,36 @@
-TARGET = iphone:clang:latest:17.0
-ARCHS = arm64
-INSTALL_TARGET_PROCESSES = Chess
+# Tweak.xm is plain Objective-C++. Build directly with the selected Xcode.
+# No implicit layout staging, Theos post-processing or bundled host libraries.
+SHELL := /bin/bash
+BUILD := .theos/pure-maia
+TWEAK := ChessAssistantPro
+DYLIB := $(BUILD)/$(TWEAK).dylib
+DEB := packages/$(TWEAK).deb
+WARN := -Wall -Wextra -Wpedantic -Werror
+IOS := xcrun --sdk iphoneos clang++
+HOST := xcrun --sdk macosx clang++
 
-include $(THEOS)/makefiles/common.mk
+.PHONY: all test package
+all: $(DYLIB)
 
-TWEAK_NAME = ChessAssistantPro
-ChessAssistantPro_FILES = Tweak.xm
-ChessAssistantPro_FRAMEWORKS = Foundation UIKit CoreML QuartzCore
-ChessAssistantPro_LIBRARIES = substrate
-ChessAssistantPro_CFLAGS = -fobjc-arc -fblocks \
-  -Wno-error=unused-function -Wno-error=unused-variable -Wno-error=unused-but-set-variable
-ChessAssistantPro_CCFLAGS = -std=c++17 \
-  -Wno-error=unused-function -Wno-error=unused-variable -Wno-error=unused-but-set-variable
+test:
+	@mkdir -p $(BUILD)
+	@set -eu; for name in board_rules engine_pipeline; do \
+	  $(HOST) -std=c++20 -O2 $(WARN) ../tests/$$name.cpp -o $(BUILD)/$$name; \
+	  $(BUILD)/$$name; \
+	done
 
-include $(THEOS_MAKE_PATH)/tweak.mk
+$(DYLIB): Tweak.xm CAPChessBoard.hpp CAPMaiaEngine.hpp CAPPosition.hpp substrate.tbd Makefile
+	@mkdir -p $(BUILD)
+	@test "$$(xcrun --sdk iphoneos --show-sdk-version | cut -d. -f1)" -ge 17
+	$(IOS) -arch arm64 -miphoneos-version-min=17.0 -std=c++20 $(WARN) \
+	  -Oz -fvisibility=hidden -fobjc-arc -fblocks -dynamiclib \
+	  -framework Foundation -framework UIKit -framework CoreML -framework QuartzCore \
+	  -Wl,-dead_strip,-x,-install_name,@rpath/$(TWEAK).dylib,-rpath,@executable_path/Frameworks \
+	  -x objective-c++ Tweak.xm -x none substrate.tbd -o $@
+	codesign --force --sign - --timestamp=none $@
+	codesign --verify $@
+	@test "$$(xcrun lipo -archs $@)" = arm64
+	@xcrun otool -L $@ | grep -F '@rpath/CydiaSubstrate.framework/CydiaSubstrate'
+
+package: $(DYLIB)
+	python3 package.py $(DYLIB) $(DEB)

@@ -2,8 +2,11 @@ name: Build Chess Assistant Pro
 
 on:
   push:
-    branches: [ main, fresh-start ]
+    branches: [main, fresh-start]
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -11,126 +14,40 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
-    env:
-      THEOS: ${{ github.workspace }}/theos
+    runs-on: macos-15
+    timeout-minutes: 20
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
-          submodules: recursive
-
-      - name: Install Linux build dependencies
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential fakeroot git perl python3 \
-            unzip curl dpkg-dev jq zstd
-
-      - name: Restore Theos cache
-        id: cache-theos
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ github.workspace }}/theos
-          key: theos-linux-ios-v10
-
-      - name: Setup Theos + iOS toolchain + SDK
-        if: steps.cache-theos.outputs.cache-hit != 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
+          persist-credentials: false
+      - name: Check SDK and run C++20 tests
         run: |
           set -euo pipefail
-          AUTH_HEADER="Authorization: token $GH_TOKEN"
-
-          # 1. Clone Theos
-          git clone --recursive https://github.com/theos/theos.git "$THEOS"
-
-          # 2. Download iPhoneOS SDK
-          echo "==> Resolving iOS SDK URL from theos/sdks releases..."
-          SDK_URL=$(curl -fsSL -H "$AUTH_HEADER" https://api.github.com/repos/theos/sdks/releases/latest \
-            | jq -r '.assets[] | select(.name | test("iPhoneOS16\\.5\\.sdk")) | .browser_download_url' 2>/dev/null) || true
-          if [[ -z "$SDK_URL" || "$SDK_URL" == "null" ]]; then
-            echo "   API resolution failed, using known-good URL"
-            SDK_URL="https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS16.5.sdk.tar.xz"
-          fi
-          echo "   SDK URL: $SDK_URL"
-          mkdir -p "$THEOS/sdks"
-          curl -fsSL -L "$SDK_URL" | tar xJf - -C "$THEOS/sdks"
-
-          # 3. Download Linux iOS toolchain
-          echo "==> Resolving Linux iOS toolchain URL..."
-          TOOLCHAIN_URL=$(curl -fsSL -H "$AUTH_HEADER" https://api.github.com/repos/kabiroberai/swift-toolchain-linux/releases/latest \
-            | jq -r '[.assets[] | select(.name | test("ubuntu.*\\.tar\\.(xz|zst)$")) | select(.name | test("aarch64") | not)] | sort_by(.name) | last | .browser_download_url' 2>/dev/null) || true
-          if [[ -z "$TOOLCHAIN_URL" || "$TOOLCHAIN_URL" == "null" ]]; then
-            echo "   API resolution failed, using known-good URL"
-            TOOLCHAIN_URL="https://github.com/kabiroberai/swift-toolchain-linux/releases/download/v2.3.0/swift-5.8-ubuntu22.04.tar.xz"
-          fi
-          echo "   Toolchain URL: $TOOLCHAIN_URL"
-          TC_TMP=$(mktemp -d)
-          if [[ "$TOOLCHAIN_URL" == *.zst ]]; then
-            curl -fsSL -L "$TOOLCHAIN_URL" | zstd -d | tar xf - -C "$TC_TMP" --strip-components=1
-          else
-            curl -fsSL -L "$TOOLCHAIN_URL" | tar xJf - -C "$TC_TMP" --strip-components=1
-          fi
-          echo "   Tarball top-level contents: $(ls "$TC_TMP")"
-          mkdir -p "$THEOS/toolchain/linux"
-          cp -a "$TC_TMP/iphone" "$THEOS/toolchain/linux/"
-          cp -a "$TC_TMP/host" "$THEOS/toolchain/linux/"
-          rm -rf "$TC_TMP"
-          chmod +x "$THEOS/toolchain/linux/iphone/bin/"* 2>/dev/null || true
-          chmod +x "$THEOS/toolchain/linux/host/bin/"* 2>/dev/null || true
-
-          # 4. Install ldid for code signing
-          echo "==> Installing ldid..."
-          LDID_URL=$(curl -fsSL -H "$AUTH_HEADER" https://api.github.com/repos/ProcursusTeam/ldid/releases/latest \
-            | jq -r '.assets[] | select(.name == "ldid_linux_x86_64") | .browser_download_url' 2>/dev/null) || true
-          if [[ -n "$LDID_URL" && "$LDID_URL" != "null" ]]; then
-            curl -fsSL -L "$LDID_URL" -o "$THEOS/bin/ldid"
-            chmod +x "$THEOS/bin/ldid"
-          fi
-
-          # 5. Sanity checks
-          echo "==> Verifying installation..."
-          ls -d "$THEOS"/sdks/iPhoneOS*.sdk || { echo "FAIL: No iOS SDK"; exit 1; }
-          test -x "$THEOS/toolchain/linux/iphone/bin/clang++" || { echo "FAIL: clang++ not executable"; exit 1; }
-          "$THEOS/toolchain/linux/iphone/bin/clang++" --version | head -2
-          echo "==> Theos setup complete"
-
-      - name: Save Theos cache
-        if: steps.cache-theos.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+          xcrun --sdk iphoneos --show-sdk-version
+          make -C ChessAssistantPro test
+      - name: Build signed ARM64 iOS 17.0 package
+        run: make -C ChessAssistantPro package
+      - name: Verify Debian payload and size
+        working-directory: ChessAssistantPro
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: |
+          set -euo pipefail
+          if ! command -v dpkg-deb >/dev/null; then brew install dpkg; fi
+          deb=packages/ChessAssistantPro.deb
+          bytes=$(wc -c < "$deb")
+          printf 'Package size %d bytes\n' "$bytes"
+          test "$bytes" -lt 1048576
+          shasum -a 256 "$deb"
+          dpkg-deb -I "$deb"
+          dpkg-deb -c "$deb"
+          prefix=./Library/MobileSubstrate/DynamicLibraries/ChessAssistantPro
+          listing=$(dpkg-deb --fsys-tarfile "$deb" | tar -tf - | LC_ALL=C sort)
+          test "$listing" = "$(printf '%s\n' "$prefix.dylib" "$prefix.plist")"
+          test "$(dpkg-deb --ctrl-tarfile "$deb" | tar -tf -)" = ./control
+      - uses: actions/upload-artifact@v7
         with:
-          path: ${{ github.workspace }}/theos
-          key: theos-linux-ios-v10
-
-      - name: Fix toolchain permissions and verify
-        run: |
-          chmod +x "$THEOS/toolchain/linux/iphone/bin/"* 2>/dev/null || true
-          chmod +x "$THEOS/toolchain/linux/host/bin/"* 2>/dev/null || true
-          chmod +x "$THEOS/bin/ldid" 2>/dev/null || true
-          echo "==> clang++:"
-          "$THEOS/toolchain/linux/iphone/bin/clang++" --version 2>&1 | head -2
-          echo "==> SDK:"
-          ls -d "$THEOS"/sdks/iPhoneOS*.sdk
-
-      - name: Build package
-        working-directory: ./ChessAssistantPro
-        run: |
-          make clean package FINALPACKAGE=1
-
-      - name: Verify deb size (must be under 1 MB)
-        working-directory: ./ChessAssistantPro
-        run: |
-          DEB=$(ls packages/*.deb | head -1)
-          SIZE=$(stat --format=%s "$DEB")
-          echo "Built deb: $DEB ($SIZE bytes)"
-          if [ "$SIZE" -gt 1048576 ]; then
-            echo "ERROR: .deb exceeds 1 MB ($SIZE bytes)"
-            exit 1
-          fi
-          echo "OK: .deb is under 1 MB"
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: chess-assistant-pro-deb
-          path: ChessAssistantPro/packages/*.deb
+          name: ChessAssistantPro-arm64
+          path: ChessAssistantPro/packages/ChessAssistantPro.deb
+          if-no-files-found: error
+          retention-days: 14

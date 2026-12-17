@@ -4,7 +4,9 @@
 #import <objc/runtime.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
-#import <substrate.h>
+// The host provides this CydiaSubstrate symbol. Keep the link contract
+// minimal so the build does not require a second copy of the framework.
+extern "C" void MSHookMessageEx(Class, SEL, IMP, IMP *);
 #include <atomic>
 #include <mutex>
 #include "CAPMaiaEngine.hpp"
@@ -12,6 +14,8 @@
 // Only the two direct calls in the verified ARM64 image participate.
 // All other Objective-C messages keep their original behavior.
 static uintptr_t capImage;
+static constexpr uintptr_t capTextSize = 0x78000;
+static_assert(std::atomic<bool>::is_always_lock_free);
 static std::atomic<bool> capEnabled{false};
 static std::atomic<uint64_t> capGeneration{1};
 static thread_local bool capInMaiaHook = false;
@@ -34,15 +38,28 @@ static uintptr_t CAPVerifiedImage() {
         const auto *h = reinterpret_cast<const mach_header_64 *>(_dyld_get_image_header(i));
         if (!h || h->magic != MH_MAGIC_64 || h->cputype != CPU_TYPE_ARM64) continue;
         const auto *p = reinterpret_cast<const uint8_t *>(h + 1);
+        bool text = false, identity = false;
         size_t remaining = h->sizeofcmds;
         for (uint32_t j = 0; j < h->ncmds && remaining >= sizeof(load_command); ++j) {
             const auto *cmd = reinterpret_cast<const load_command *>(p);
             if (cmd->cmdsize < sizeof(load_command) || cmd->cmdsize > remaining) break;
+            if (cmd->cmd == LC_SEGMENT_64 && cmd->cmdsize >= sizeof(segment_command_64)) {
+                const auto *seg = reinterpret_cast<const segment_command_64 *>(p);
+                if (!strncmp(seg->segname, "__TEXT", 16) && seg->vmaddr == 0 &&
+                    seg->vmsize == capTextSize && seg->filesize >= 0x642cc) text = true;
+            }
             if (cmd->cmd == LC_UUID && cmd->cmdsize >= sizeof(uuid_command) &&
                 !memcmp(reinterpret_cast<const uuid_command *>(p)->uuid, uuid, sizeof(uuid)))
-                return reinterpret_cast<uintptr_t>(h);
+                identity = true;
             p += cmd->cmdsize;
             remaining -= cmd->cmdsize;
+        }
+        if (identity && text) {
+            const auto *code = reinterpret_cast<const uint8_t *>(h);
+            uint32_t fen, predict;
+            memcpy(&fen, code + 0x5d364, 4);
+            memcpy(&predict, code + 0x642c8, 4);
+            if (fen == 0x94002e3f && predict == 0x9400165e) return reinterpret_cast<uintptr_t>(h);
         }
     }
     return 0;
@@ -50,6 +67,7 @@ static uintptr_t CAPVerifiedImage() {
 
 struct CAPSnapshot {
     char fen[129]{};
+    const char *className = nullptr;
     uint64_t generation = 0;
     cap::Clock::time_point at{};
 };
@@ -61,15 +79,19 @@ template<int Slot> struct CAPStringHook {
     static inline IMP original = nullptr;
     static const char *read(id object, SEL sel) {
         const auto caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
-        const auto bytes = reinterpret_cast<const char *(*)(id, SEL)>(original)(object, sel);
-        if (caller == capImage + 0x5d368 && !capInMaiaHook) {
-            capPending = {};
-            if (capEnabled.load() && bytes) {
+        const auto forward = reinterpret_cast<const char *(*)(id, SEL)>(original);
+        const uintptr_t offset = caller - capImage;
+        if (offset >= capTextSize || offset != 0x5d368 ||
+            !capEnabled.load(std::memory_order_relaxed) || capInMaiaHook)
+            return forward(object, sel);
+        const auto bytes = forward(object, sel);
+        capPending = {};
+        if (bytes) {
+                capPending.className = object_getClassName(object);
                 capPending.generation = capGeneration.load();
                 capPending.at = cap::Clock::now();
                 const size_t n = strnlen(bytes, sizeof(capPending.fen));
                 if (n < sizeof(capPending.fen)) memcpy(capPending.fen, bytes, n + 1);
-            }
         }
         return bytes;
     }
@@ -81,10 +103,10 @@ template<int Slot> struct CAPStringHook {
 static void CAPInstallCapture() {
     // Use runtime samples rather than assuming a private Foundation class name.
     NSArray<NSString *> *samples = @[
-        [NSString stringWithUTF8String:"8/8/8/8/8/8/8/8 w - - 0 1"],
-        [NSMutableString stringWithCapacity:96],
-        [NSString stringWithFormat:@"position-%@", NSUUID.UUID.UUIDString],
-        @"constant"
+        [NSString stringWithUTF8String:"4k3/8/8/8/8/8/8/4K3 w - - 0 1"],
+        [NSMutableString stringWithString:@"4k3/8/8/8/8/8/8/4K3 w - - 0 1"],
+        [NSString stringWithFormat:@"%@ %@ %@ - 0 1", @"4k3/8/8/8/8/8/8/4K3", @"b", @"-"],
+        @"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
     ];
     Class seen[4]{};
     int count = 0;
@@ -204,6 +226,26 @@ static Provider CAPOutput(const cap::Prediction& p, MLMultiArrayDataType policyT
 struct CAPStream {
     std::mutex mutex;
     cap::MaiaEngine engine;
+    unsigned saved = 0;
+    CAPStream() {
+        cap::Settings cfg;
+        arc4random_buf(&cfg.seed, sizeof(cfg.seed));
+        engine = cap::MaiaEngine(cfg);
+        NSDictionary *d = [NSUserDefaults.standardUserDefaults dictionaryForKey:@"CAP.Session.v1"];
+        cap::SessionStats stats{[d[@"mean"] doubleValue], [d[@"form"] doubleValue], [d[@"games"] unsignedIntValue]};
+        if (stats.meanLoss >= 0 && stats.meanLoss <= 1 && std::abs(stats.form) <= .2) {
+            engine.restore(stats);
+            saved = stats.games;
+        }
+    }
+    void persist() {
+        const auto s = engine.session();
+        if (saved == s.games) return;
+        [NSUserDefaults.standardUserDefaults setObject:@{
+            @"mean": @(s.meanLoss), @"form": @(s.form), @"games": @(s.games)
+        } forKey:@"CAP.Session.v1"];
+        saved = s.games;
+    }
     uint64_t generation = 0;
     __weak MLModel *model = nil;
 };
@@ -214,21 +256,31 @@ struct CAPFallback {
     NSError *error = nil;
 };
 
-static void CAPReport(const cap::Result& r, const cap::Board& b, int elo, bool captured,
+static void CAPReport(const cap::Result& r, const char *source, const char *observed,
                       cap::Clock::time_point start) {
-    NSMutableString *top = [NSMutableString string];
-    if (r.output) {
-        const auto& ranked = r.output->ranked;
-        for (size_t i = 0; i < std::min<size_t>(3, ranked.size()); ++i)
-            [top appendFormat:@" %s %.2f%%", ranked[i].move.uci, 100 * ranked[i].probability];
+    if (r.hit || !r.output) return;
+    const auto& out = *r.output;
+    if (out.ranked.empty()) {
+        CAPUILog([NSString stringWithFormat:@"[MAIA-20L+] terminal=%d last=%s", int(out.terminal), observed]);
+        return;
     }
-    const auto ms = std::chrono::duration<double, std::milli>(cap::Clock::now() - start).count();
-    NSString *score = r.output ? [NSString stringWithFormat:@"%.5f", r.output->expected] : @"n/a";
-    CAPUILog([NSString stringWithFormat:
-        @"%c %d %@ %@ root=%d p1=%d p2=%d p3=%d %.3fms E=%@%@%@",
-        b.whiteToMove ? 'w' : 'b', elo, captured ? @"FEN" : @"reconciled",
-        r.hit ? @"hit" : @"miss", r.calls[0], r.calls[1], r.calls[2], r.calls[3],
-        ms, score, top, r.failed ? @" failed" : r.expired ? @" deadline" : @""]);
+    const auto& x = out.mind;
+    static const char *styles[] = {"ATTACKER","SOLID_POSITIONAL","TACTICAL_GAMBITEER","CHAMELEON_MASTER","ENDGAME_GRINDER"};
+    static const char *profiles[] = {"AGGR","SOLID","SHARP","ERRATIC"};
+    const auto& pick = out.ranked.front();
+    for (const auto& c : out.lines) {
+        if (cap::Board::moveToIndex(c.move) != cap::Board::moveToIndex(pick.move)) continue;
+        const double ms = std::chrono::duration<double,std::milli>(cap::Clock::now()-start).count();
+        CAPUILog([NSString stringWithFormat:
+            @"[MAIA-20L+] E=%d/%d V=%.3f H=%.2f T=%.2f st=%s ph=%s sty=%s opp=%s eco=%s/%s "
+             "p=%d/%d/%d/%d raw=%s -> pick=%s(dEV=%.3f%s%s%s%s) %.2fms%s TV=%.3f last=%s fen=%s",
+            x.elo,x.effective,out.expected,x.entropy,x.temperature,x.state(),x.phase(),
+            styles[int(x.style)],profiles[int(x.opponent)],x.map.band,x.map.name(),
+            r.calls[0],r.calls[1],r.calls[2],r.calls[3],out.raw.uci,pick.move.uci,c.loss,
+            c.brilliant?" BRILL!":"",c.trick?" TRICK":"",c.miss?" MISS":"",c.forcedWin?" MATE":"",
+            ms,r.expired?" deadline":"",x.divergence,observed,source ? source : "reconciled"]);
+        break;
+    }
 }
 
 static Provider CAPAnalyze(MLModel *model, SEL selector, Provider input,
@@ -274,10 +326,12 @@ static Provider CAPAnalyze(MLModel *model, SEL selector, Provider input,
     if (!board) return nil;
     const auto deadline = start + stream.engine.budget();
     const auto active = [&] { return capEnabled.load() && capGeneration.load() == generation; };
+    bool firstCall = true;
     auto evaluate = [&](const cap::Tokens& t, int a, int b) -> std::unique_ptr<cap::Prediction> {
         @autoreleasepool {
             if (!active()) throw cap::InputRejected{};
-            const bool root = !fallback.attempted;
+            const bool root = firstCall && a == selfElo && b == oppoElo;
+            firstCall = false;
             Provider features = root ? input : CAPInput(t, a, b, tokens.dataType);
             if (!features) throw cap::InputRejected{};
             NSError *err = nil;
@@ -309,17 +363,19 @@ static Provider CAPAnalyze(MLModel *model, SEL selector, Provider input,
     }
     Provider output = r.output && r.output->terminal == cap::Terminal::None
         ? CAPOutput(r.output->prediction, policy.dataType, value.dataType) : nil;
-    CAPReport(r, *board, selfElo, captured, start);
+    if (!active()) return nil;
+    if (!r.hit) stream.persist();
+    CAPReport(r, snapshot.className, stream.engine.observedQuality(), start);
     return output;
 }
 
 static Provider CAPHookedPrediction(MLModel *model, SEL sel, Provider features, NSError **error) {
     const auto caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     const auto original = reinterpret_cast<Predict>(capPrediction);
-    if (caller != capImage + 0x642cc || capInMaiaHook) return original(model, sel, features, error);
+    if (!cap::routePrediction(caller - capImage, capEnabled.load(std::memory_order_relaxed)) ||
+        capInMaiaHook) return original(model, sel, features, error);
     const CAPSnapshot snapshot = capPending;
     capPending = {};
-    if (!capEnabled.load()) return original(model, sel, features, error);
 
     struct Guard {
         Guard() { capInMaiaHook = true; }
@@ -350,7 +406,7 @@ static char kCAPDebugLogBtnKey;
 static void CAPShowDebugLog(UIView *fromView) {
     UIViewController *presenter = fromView.window.rootViewController;
     while (presenter.presentedViewController) presenter = presenter.presentedViewController;
-    if (!presenter) return;
+    if (!presenter || presenter.isBeingDismissed) return;
     NSString *text;
     @synchronized(capInAppLogEntries) {
         text = capInAppLogEntries.count > 0
@@ -366,6 +422,9 @@ static void CAPShowDebugLog(UIView *fromView) {
     tv.textColor = [UIColor greenColor];
     tv.font = [UIFont fontWithName:@"Menlo" size:11];
     tv.editable = NO;
+    tv.selectable = YES;
+    tv.alwaysBounceVertical = YES;
+    tv.frame = logVC.view.bounds;
     tv.text = text;
     [logVC.view addSubview:tv];
     __weak UIViewController *weakVC = logVC;

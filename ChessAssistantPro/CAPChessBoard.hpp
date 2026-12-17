@@ -633,6 +633,57 @@ struct Board {
         return true;
     }
 
+    // Lightweight geometry, independent of move probabilities or a search.
+    enum Motif : unsigned { Hanging=1, Fork=2, Pin=4, Skewer=8, Discovered=16,
+        DoubleCheck=32, BackRank=64, FFile=128, Exposed=256, Trapped=512 };
+    unsigned motifs(int square, bool us) const {
+        if(square<0 || square>=64 || !isColor(sq[square],us)) return 0;
+        const int k=findKing(!us), t=pieceType(sq[square]);
+        if(k<0) return 0;
+        const int checks=attackCount(k,us);
+        unsigned flags=0;
+        if(checks>=2) flags|=DoubleCheck;
+        Board without=*this;
+        without.sq[square]=EMPTY;
+        if(checks && without.isAttacked(k,us)) flags|=Discovered;
+        if(kingShelter(!us)<=1) flags|=Exposed;
+        if(checks && k/8==(us?7:0)) {
+            bool boxed=true;
+            for(int f=std::max(0,(k&7)-1);f<=std::min(7,(k&7)+1);++f)
+                if(!isColor(sq[(us?48:8)+f],!us)) boxed=false;
+            if(boxed) flags|=BackRank;
+        }
+        if(isAttacked(us?53:13,us)) flags|=FFile;
+        if(t!=6 && isAttacked(square,!us) && !isAttacked(square,us)) {
+            flags|=Hanging;
+            Board a=*this;
+            a.whiteToMove=us;
+            a.epSquare=-1;
+            bool escapes=false;
+            for(const auto& m:a.generateLegalMoves()) if(m.from==square &&
+                !a.makeMove(m).isAttacked(m.to,!us)) { escapes=true; break; }
+            if(!escapes) flags|=Trapped;
+        }
+        int targets=0;
+        for(int i=0;i<64;++i) if(isColor(sq[i],!us) && pieceType(sq[i])>=2 &&
+            attackCount(i,us)>without.attackCount(i,us)) ++targets;
+        if(targets>=2) flags|=Fork;
+        if(t>=3 && t<=5) for(int df=-1;df<=1;++df) for(int dr=-1;dr<=1;++dr) {
+            if((!df && !dr) || (t==3 && (!df || !dr)) || (t==4 && df && dr)) continue;
+            int front=0;
+            for(int f=(square&7)+df,r=square/8+dr;f>=0&&f<8&&r>=0&&r<8;f+=df,r+=dr) {
+                const Piece pc=sq[r*8+f];
+                if(!pc) continue;
+                if(isColor(pc,us)) break;
+                if(!front) { front=pieceType(pc); continue; }
+                if(pieceType(pc)>front) flags|=Pin;
+                if(pieceType(pc)<front) flags|=Skewer;
+                break;
+            }
+        }
+        return flags;
+    }
+
     // FNV-1a hash of the board position
     uint64_t hash() const {
         uint64_t h = 14695981039346656037ULL;

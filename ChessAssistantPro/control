@@ -1,8 +1,10 @@
 Package: com.jerich.chessassistantpro
 Name: Chess Assistant Pro
-Version: 1.0.0
+Version: 2.0.0
 Architecture: iphoneos-arm64
-Description: In-process SF19/Triumviratus/Maia3 engines, JB-18 personality, blitz/bullet DBs, audit logging
+Description: Lightweight Pure-Maia chess analysis with ECO structural guidance
+ Uses the host Maia model for rating-aware move selection, practical
+ lookahead and endgame guidance. Requires the compatible Chess host.
 Maintainer: Jerich
 Author: Jerich
 Section: Tweaks

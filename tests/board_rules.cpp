@@ -138,6 +138,49 @@ void generatedIndex(const char* fen, string_view uci, int expected) {
     expect(uci, std::to_string(actual), std::to_string(expected));
 }
 
+void geometry() {
+    struct Case { const char *name,*fen; int square; unsigned mask; };
+    constexpr Case cases[]={
+        {"fork","3q3k/6b1/4N3/8/8/8/8/6K1",44,Board::Fork},
+        {"pin","4k3/4q3/8/8/8/8/8/4R1K1",4,Board::Pin},
+        {"skewer","4q3/4k3/8/8/8/8/8/4R1K1",4,Board::Skewer},
+        {"double check","4r1k1/6pp/7N/3Q4/8/8/8/6K1",47,Board::DoubleCheck|Board::Discovered},
+        {"back rank","R5k1/5ppp/8/8/8/8/8/6K1",56,Board::BackRank},
+        {"f7 pressure","4k3/5p2/8/8/2B5/8/8/6K1",26,Board::FFile},
+        {"loose queen","4k3/8/8/2p5/3Q4/8/8/6K1",27,Board::Hanging|Board::Exposed},
+        {"trapped knight","N2k4/p1n5/8/8/8/8/8/6K1",56,Board::Trapped}
+    };
+    for(auto c:cases) {
+        const Board b=Board::fromFEN((string(c.fen)+" b - - 0 12").c_str());
+        check(c.name,b.validPosition() && (b.motifs(c.square,true)&c.mask)==c.mask);
+    }
+    const auto mirrored=Board::fromFEN("6k1/8/8/2b5/8/8/5P2/4K3 w - - 0 12");
+    check("f2 pressure",mirrored.motifs(34,false)&Board::FFile);
+    auto apply=[](const Board& b,string_view uci) {
+        for(const auto& m:b.generateLegalMoves()) if(uci==m.uci) return b.makeMove(m);
+        check(uci,false);
+        return b;
+    };
+    auto net=Board::fromFEN("4r1k1/5Npp/8/3Q4/8/8/8/6K1 w - - 2 31");
+    auto doubleCheck=apply(net,"f7h6");
+    check("clearance exposes queen",!net.isAttacked(62,true) && doubleCheck.attackCount(62,true)==2);
+    auto offer=apply(apply(doubleCheck,"g8h8"),"d5g8");
+    auto forced=apply(offer,"e8g8");
+    check("attraction and deflection",offer.generateLegalMoves().size()==1 && forced.sq[62]==cap::B_ROOK &&
+          apply(forced,"h6f7").terminal()==cap::Terminal::Checkmate);
+    auto xray=Board::fromFEN("4k3/4q3/8/8/8/8/8/4R1K1 w - - 0 12");
+    check("x-ray through queen",!xray.isAttacked(60,true) && apply(xray,"e1e7").inCheck());
+    auto block=Board::fromFEN("4r1k1/8/8/8/8/8/3B4/4K3 w - - 0 12");
+    check("interference",block.inCheck() && !apply(block,"d2e3").inCheck());
+    auto zwischen=Board::fromFEN("4k3/5p2/8/8/2B5/8/3q4/3R3K w - - 0 12");
+    check("intermezzo before recapture",apply(zwischen,"c4f7").inCheck() && zwischen.isAttacked(11,true));
+    auto opposition=Board::fromFEN("4k3/8/4K3/4P3/8/8/8/8 b - - 0 50");
+    check("opposition zugzwang",!opposition.inCheck() && opposition.generateLegalMoves().size()==2 &&
+          !apply(opposition,"e8d8").inCheck());
+    auto quiet=Board::fromFEN("8/8/6Q1/8/7K/8/8/7k w - - 0 1");
+    check("quiet threat",!apply(quiet,"h4g3").inCheck() && apply(quiet,"h4g3").generateLegalMoves().size()==1);
+}
+
 void attacks() {
     // Two pawns, a knight, two bishops, rook, queen and adjacent king.
     const Board w = Board::fromFEN("3Q3k/8/1B3B2/8/2K5/2P1PN2/8/3R4 w - - 0 1");
@@ -328,6 +371,7 @@ int main() {
     std::cout << "Move vocabulary and generated moves: " << checks - start << " checks\n";
     start = checks;
     attacks();
+    geometry();
     std::cout << "Attack counts and rule guards: " << checks - start << " checks\n";
     start = checks;
     terminalPositions();

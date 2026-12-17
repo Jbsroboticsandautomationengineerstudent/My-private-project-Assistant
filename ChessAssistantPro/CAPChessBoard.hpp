@@ -10,6 +10,8 @@
 
 namespace cap {
 
+enum class Terminal { None, Checkmate, Stalemate, Insufficient, FiftyMove, Threefold };
+
 enum Piece : uint8_t {
     EMPTY = 0,
     W_PAWN = 1, W_KNIGHT = 2, W_BISHOP = 3, W_ROOK = 4, W_QUEEN = 5, W_KING = 6,
@@ -328,6 +330,37 @@ struct Board {
         return moves;
     }
 
+    // A mate can still be constructed with two knights or opposite-color
+    // bishops. Only count material that rules out every possible mating line.
+    bool insufficientMaterial() const {
+        int knights = 0;
+        int bishopColors = 0;
+        for (int i = 0; i < 64; ++i) {
+            if (sq[i] == EMPTY) continue;
+            switch (pieceType(sq[i])) {
+                case W_KING: break;
+                case W_KNIGHT: ++knights; break;
+                case W_BISHOP: bishopColors |= 1 << ((i ^ (i >> 3)) & 1); break;
+                default: return false;
+            }
+        }
+        return knights == 0 ? bishopColors != 3 : knights == 1 && bishopColors == 0;
+    }
+
+    // Search assumes draws are claimed when available. A checkmating move
+    // ends the game first, even if it also raises the halfmove clock to 100.
+    Terminal terminal(int occurrences, const std::vector<Move>& legal) const {
+        if (legal.empty()) return inCheck() ? Terminal::Checkmate : Terminal::Stalemate;
+        if (insufficientMaterial()) return Terminal::Insufficient;
+        if (halfmove >= 100) return Terminal::FiftyMove;
+        if (occurrences >= 3) return Terminal::Threefold;
+        return Terminal::None;
+    }
+
+    Terminal terminal(int occurrences = 1) const {
+        return terminal(occurrences, generateLegalMoves());
+    }
+
     // Parse FEN
     static Board fromFEN(const char *fen) {
         Board b{};
@@ -414,6 +447,59 @@ struct Board {
         } else fen += '-';
         fen += " " + std::to_string(halfmove) + " " + std::to_string(fullmove);
         return fen;
+    }
+
+    // Check the invariants needed for standard chess move generation. This
+    // does not attempt to reconstruct the entire game from a single position.
+    bool validPosition() const {
+        if (halfmove < 0 || fullmove < 1 || castling > 15) return false;
+        int kings[2]{}, pawns[2]{}, pieces[2]{};
+        for (int i = 0; i < 64; ++i) {
+            const Piece pc = sq[i];
+            if (pc == EMPTY) continue;
+            if (!isWhite(pc) && !isBlack(pc)) return false;
+            const int color = isWhite(pc) ? 0 : 1;
+            if (++pieces[color] > 16) return false;
+            if (pieceType(pc) == W_KING) ++kings[color];
+            if (pieceType(pc) == W_PAWN && (i < 8 || i >= 56 || ++pawns[color] > 8))
+                return false;
+        }
+        if (kings[0] != 1 || kings[1] != 1) return false;
+        if (isAttacked(findKing(!whiteToMove), whiteToMove)) return false;
+        if (attackCount(findKing(whiteToMove), !whiteToMove) > 2) return false;
+        if ((castling & 3) && sq[4] != W_KING) return false;
+        if ((castling & 12) && sq[60] != B_KING) return false;
+        if ((castling & 1) && sq[7] != W_ROOK) return false;
+        if ((castling & 2) && sq[0] != W_ROOK) return false;
+        if ((castling & 4) && sq[63] != B_ROOK) return false;
+        if ((castling & 8) && sq[56] != B_ROOK) return false;
+        if (epSquare == -1) return true;
+        // Standard FEN may record a double push even if nobody can capture.
+        const int step = whiteToMove ? 8 : -8;
+        return epSquare / 8 == (whiteToMove ? 5 : 2) && halfmove == 0 &&
+               sq[epSquare] == EMPTY && sq[epSquare + step] == EMPTY &&
+               sq[epSquare - step] == (whiteToMove ? B_PAWN : W_PAWN);
+    }
+
+    // Require an exact canonical FEN round trip to reject malformed fields,
+    // unknown symbols and silently clamped counters in the permissive parser.
+    // Four-field positions omit both clocks and default to 0 and 1.
+    static bool tryFromFEN(const char* fen, Board& out) {
+        if (!fen) return false;
+        size_t length = 0;
+        int separators = 0;
+        while (fen[length]) {
+            if (length >= 128) return false;
+            if (fen[length++] == ' ') ++separators;
+        }
+        if (separators != 3 && separators != 5) return false;
+        const Board parsed = fromFEN(fen);
+        if (!parsed.validPosition()) return false;
+        std::string expected(fen, length);
+        if (separators == 3) expected += " 0 1";
+        if (parsed.toFEN() != expected) return false;
+        out = parsed;
+        return true;
     }
 
     static constexpr int moveCount = 4352;
@@ -557,6 +643,20 @@ struct Board {
         h ^= castling; h *= 1099511628211ULL;
         h ^= (uint8_t)(epSquare + 1); h *= 1099511628211ULL;
         return h;
+    }
+
+    // Repetition depends on legal move availability. A pinned pawn cannot
+    // make an otherwise identical position distinct by its nominal EP right.
+    uint64_t repetitionHash() const {
+        if (epSquare == -1) return hash();
+        for (const auto& move : generateLegalMoves()) {
+            if (move.to == epSquare && pieceType(sq[move.from]) == W_PAWN &&
+                sq[move.to] == EMPTY && (move.from & 7) != (move.to & 7))
+                return hash();
+        }
+        Board canonical = *this;
+        canonical.epSquare = -1;
+        return canonical.hash();
     }
 };
 

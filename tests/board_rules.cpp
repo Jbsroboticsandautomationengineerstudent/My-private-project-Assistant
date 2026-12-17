@@ -155,6 +155,93 @@ void attacks() {
     forbidden("4k3/8/8/4P3/8/8/8/4K3 w - d6 0 1", "e5d6");
 }
 
+void terminalPositions() {
+    using cap::Terminal;
+    const Board mate = Board::fromFEN("7k/6Q1/5K2/8/8/8/8/8 b - - 100 86");
+    check("mate before draw claims", mate.terminal(3) == Terminal::Checkmate);
+    const Board stalemate = Board::fromFEN("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1");
+    check("stalemate", stalemate.terminal() == Terminal::Stalemate);
+    const Board live = Board::fromFEN("7k/8/8/8/8/8/3R4/2K5 w - - 99 86");
+    const auto legal = live.generateLegalMoves();
+    check("one occurrence", live.terminal(1, legal) == Terminal::None);
+    check("two occurrences", live.terminal(2, legal) == Terminal::None);
+    check("third occurrence", live.terminal(3, legal) == Terminal::Threefold);
+    check("later repetition", live.terminal(4) == Terminal::Threefold);
+    check("fifty moves on quiet move", live.makeMove(legal.front()).terminal() == Terminal::FiftyMove);
+    for (const char* fen : {
+        "7k/8/8/8/8/8/8/2K5 w - - 0 1",
+        "7k/8/8/8/8/8/3N4/2K5 w - - 0 1",
+        "7k/3b4/8/8/8/8/8/2K5 w - - 0 1",
+        "7k/8/3b4/8/8/8/3B4/2K5 w - - 0 1",
+        "7k/8/3b4/8/1B6/8/3B4/2K5 w - - 0 1"})
+        check(fen, Board::fromFEN(fen).terminal() == Terminal::Insufficient);
+    for (const char* fen : {
+        "7k/8/8/8/8/8/3NN3/2K5 w - - 0 1",
+        "7k/8/8/8/8/8/3BN3/2K5 w - - 0 1",
+        "7k/3b4/8/8/8/8/3B4/2K5 w - - 0 1",
+        "7k/8/8/8/8/8/3P4/2K5 w - - 0 1"})
+        check(fen, Board::fromFEN(fen).terminal() == Terminal::None);
+}
+
+void checkedFEN() {
+    Board result{};
+    for (const char* fen : {
+        "r3k2r/8/8/3pP3/8/8/8/R3K2R w KQkq d6 0 22",
+        "4k3/8/8/8/3Pp3/8/8/4K3 b - d3 0 9",
+        "4k3/8/8/8/3P4/8/8/4K3 b - d3 0 9",
+        "7k/6Q1/5K2/8/8/8/8/8 b - - 100 86"}) {
+        check(fen, Board::tryFromFEN(fen, result));
+        expect("preserve all fields", result.toFEN(), fen);
+    }
+    check("four fields", Board::tryFromFEN("4k3/8/8/8/8/8/8/4K3 b - -", result));
+    const string retained = "4k3/8/8/8/8/8/8/4K3 b - - 0 1";
+    expect("default omitted clocks", result.toFEN(), retained);
+    check("null FEN", !Board::tryFromFEN(nullptr, result));
+    check("oversized FEN", !Board::tryFromFEN(string(150, 'x').c_str(), result));
+    for (const char* fen : {
+        "", "8/8/8/8/8/8/8/8 w - - 0 1", "4k3/8/8/8/8/8/8/4KK2 w - - 0 1",
+        "4k3/8/8/8/8/8/8/4K3 x - - 0 1", "4k3/8/8/8/8/8/4K3 w - - 0 1",
+        "4k3/8/8/8/8/8/8/4K4 w - - 0 1", "4k3/8/8/8/8/8/8/4K2x w - - 0 1",
+        "4k3/8/8/8/8/8/8/4K3 w K - 0 1", "4k3/8/8/8/8/8/8/4K2R w KK - 0 1",
+        "4k3/8/8/8/8/8/8/4K3 w - d6 0 1", "4k3/8/8/3p4/8/8/8/4K3 b - d6 0 1",
+        "4k3/8/8/3p4/8/8/8/4K3 w - d6 2 1", "4k3/3n4/8/3p4/8/8/8/4K3 w - d6 0 1",
+        "4k3/8/8/8/8/8/8/4K3 w - - -1 1", "4k3/8/8/8/8/8/8/4K3 w - - 0 0",
+        "4k3/8/8/8/8/8/8/4K3 w - - 0", "4k3/8/8/8/8/8/8/4K3 w - - 2147483648 1",
+        "4k3/8/8/8/8/8/8/4K3 w - - 0 1 extra", "4k3/8/8/8/8/8/8/P3K3 w - - 0 1",
+        "4k3/8/8/8/8/8/4R3/4K3 w - - 0 1", "8/8/8/8/8/8/4k3/4K3 w - - 0 1"})
+        check(fen, !Board::tryFromFEN(fen, result));
+    expect("bad FEN leaves output untouched", result.toFEN(), retained);
+}
+
+void repetitionIdentity() {
+    const Board b = Board::fromFEN("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 7 18");
+    Board changed = b;
+    changed.halfmove = 25;
+    changed.fullmove = 27;
+    check("clocks ignored", changed.repetitionHash() == b.repetitionHash());
+    changed.whiteToMove = false;
+    check("side matters", changed.repetitionHash() != b.repetitionHash());
+    changed = b;
+    changed.castling = 0;
+    check("castling matters", changed.repetitionHash() != b.repetitionHash());
+    for (const char* fen : {
+        "4k3/8/8/3p4/8/8/8/4K3 w - d6 0 9",
+        "k3r3/8/8/3pP3/8/8/8/4K3 w - d6 0 9"}) {
+        Board ep = Board::fromFEN(fen);
+        const auto original = ep.repetitionHash();
+        ep.epSquare = -1;
+        check("unavailable or pinned EP", ep.repetitionHash() == original);
+    }
+    for (const char* fen : {
+        "4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 9",
+        "4k3/8/8/8/3Pp3/8/8/4K3 b - d3 0 9"}) {
+        Board ep = Board::fromFEN(fen);
+        const auto original = ep.repetitionHash();
+        ep.epSquare = -1;
+        check("legal EP matters", ep.repetitionHash() != original);
+    }
+}
+
 // Count all legal move sequences, without evaluating or selecting moves.
 uint64_t perft(const Board& board, int depth) {
     if (depth == 0) return 1;
@@ -242,6 +329,11 @@ int main() {
     start = checks;
     attacks();
     std::cout << "Attack counts and rule guards: " << checks - start << " checks\n";
+    start = checks;
+    terminalPositions();
+    checkedFEN();
+    repetitionIdentity();
+    std::cout << "Terminal, FEN and repetition: " << checks - start << " checks\n";
     std::cout << checks << " checks, " << failures << " failures\n";
     return failures != 0;
 }

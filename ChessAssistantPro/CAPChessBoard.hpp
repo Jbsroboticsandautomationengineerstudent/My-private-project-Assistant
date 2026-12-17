@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <climits>
 #include <cstring>
 #include <cmath>
 #include <string>
@@ -40,6 +41,7 @@ struct Board {
     uint8_t castling;       // bit0=K, bit1=Q, bit2=k, bit3=q
     int8_t epSquare;        // -1 if none, else 0..63
     int halfmove;
+    int fullmove = 1;
 
     // Material counts
     int whiteMaterial() const {
@@ -173,7 +175,8 @@ struct Board {
         b.sq[m.to] = moved;
         b.sq[m.from] = EMPTY;
         b.epSquare = -1;
-        b.halfmove++;
+        if (b.halfmove < INT_MAX) ++b.halfmove;
+        if (!whiteToMove && b.fullmove < INT_MAX) ++b.fullmove;
 
         int pt = pieceType(moved);
         // Pawn
@@ -393,6 +396,20 @@ struct Board {
             if (ef >= 0 && ef < 8 && er >= 0 && er < 8)
                 b.epSquare = er * 8 + ef;
         }
+        // Accept four-field positions as well as FEN with both counters.
+        while (*p && *p != ' ') ++p;
+        auto readCounter = [&p](int fallback) {
+            while (*p == ' ') ++p;
+            if (*p < '0' || *p > '9') return fallback;
+            int value = 0;
+            while (*p >= '0' && *p <= '9') {
+                const int digit = *p++ - '0';
+                value = value > (INT_MAX - digit) / 10 ? INT_MAX : value * 10 + digit;
+            }
+            return value;
+        };
+        b.halfmove = readCounter(0);
+        b.fullmove = std::max(1, readCounter(1));
         return b;
     }
 
@@ -404,7 +421,8 @@ struct Board {
                 Piece p = sq[r * 8 + f];
                 if (p == EMPTY) { empty++; continue; }
                 if (empty) { fen += ('0' + empty); empty = 0; }
-                const char *pc = ".PNBRQKxx.pnbrqk";
+                static constexpr char pc[] = ".PNBRQK..pnbrqk";
+                static_assert(sizeof(pc) == B_KING + 2);
                 fen += pc[p];
             }
             if (empty) fen += ('0' + empty);
@@ -420,7 +438,7 @@ struct Board {
             fen += ('a' + (epSquare & 7));
             fen += ('1' + (epSquare >> 3));
         } else fen += '-';
-        fen += " 0 1";
+        fen += " " + std::to_string(halfmove) + " " + std::to_string(fullmove);
         return fen;
     }
 

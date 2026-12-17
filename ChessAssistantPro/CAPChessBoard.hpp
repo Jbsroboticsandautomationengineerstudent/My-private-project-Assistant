@@ -394,7 +394,7 @@ struct Board {
         if (*p && *p != '-') {
             int ef = p[0] - 'a', er = p[1] - '1';
             if (ef >= 0 && ef < 8 && er >= 0 && er < 8)
-                b.epSquare = er * 8 + ef;
+                b.epSquare = static_cast<int8_t>(er * 8 + ef);
         }
         // Accept four-field positions as well as FEN with both counters.
         while (*p && *p != ' ') ++p;
@@ -420,12 +420,12 @@ struct Board {
             for (int f = 0; f < 8; f++) {
                 Piece p = sq[r * 8 + f];
                 if (p == EMPTY) { empty++; continue; }
-                if (empty) { fen += ('0' + empty); empty = 0; }
+                if (empty) { fen += static_cast<char>('0' + empty); empty = 0; }
                 static constexpr char pc[] = ".PNBRQK..pnbrqk";
                 static_assert(sizeof(pc) == B_KING + 2);
                 fen += pc[p];
             }
-            if (empty) fen += ('0' + empty);
+            if (empty) fen += static_cast<char>('0' + empty);
             if (r > 0) fen += '/';
         }
         fen += whiteToMove ? " w " : " b ";
@@ -527,7 +527,7 @@ struct Board {
         for (int i = 0; i < 64; i++) {
             h ^= sq[i]; h *= 1099511628211ULL;
         }
-        h ^= whiteToMove; h *= 1099511628211ULL;
+        h ^= static_cast<uint64_t>(whiteToMove); h *= 1099511628211ULL;
         h ^= castling; h *= 1099511628211ULL;
         h ^= (uint8_t)(epSquare + 1); h *= 1099511628211ULL;
         return h;

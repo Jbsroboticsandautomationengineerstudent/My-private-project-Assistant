@@ -1,7 +1,8 @@
-// Standalone C++20 test. No app, model, network or chess engine required.
+// Standalone C++17/20 test. No app, model, network or chess engine required.
 // c++ -std=c++20 -O2 tests/board_rules.cpp -o board_rules && ./board_rules
 #include "../ChessAssistantPro/CAPChessBoard.hpp"
 
+#include <array>
 #include <iostream>
 #include <string_view>
 
@@ -39,6 +40,119 @@ void forbidden(const char* fen, string_view uci) {
     for (const auto& move : Board::fromFEN(fen).generateLegalMoves())
         if (uci == move.uci) ++matches;
     expect(uci, std::to_string(matches), "0");
+}
+
+void check(string_view label, bool ok, int index = -1) {
+    ++checks;
+    if (ok) return;
+    ++failures;
+    std::cerr << label;
+    if (index >= 0) std::cerr << " at index " << index;
+    std::cerr << '\n';
+}
+
+using Tokens = std::array<float, 6144>;
+static_assert(Board::tokenCount == 6144 && Board::moveCount == 4352);
+
+// Golden rows from emulating Chess.dylib (SHA-256 cd55bdb7287ced29...)
+// at 0x64D8C, 0x63FE0 and 0x64124. Each character specifies a complete
+// repeated 96-float row in model order. Uppercase means the side to move.
+void golden(string_view name, const char* fen, string_view rows) {
+    const Board board = Board::fromFEN(fen);
+    constexpr string_view channels = "PNBRQKpnbrqk";
+    if (rows.size() != 64 || rows.find_first_not_of(".PNBRQKpnbrqk") != string_view::npos) {
+        check("invalid golden fixture", false);
+        return;
+    }
+    Tokens expected{}, actual{};
+    actual.fill(-1.0f);
+    Board::encodeTokens(board, actual.data());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        expected[i] = rows[i / 96] == channels[i % 12] ? 1.0f : 0.0f;
+        check(name, std::memcmp(&actual[i], &expected[i], sizeof(float)) == 0,
+              static_cast<int>(i));
+    }
+
+    Board decoded{};
+    check("decode golden", Board::decodeTokens(expected.data(), board.whiteToMove, decoded));
+    check("placement and mover", decoded.whiteToMove == board.whiteToMove &&
+          std::equal(decoded.sq, decoded.sq + 64, board.sq));
+    check("metadata unavailable", decoded.castling == 0 && decoded.epSquare == -1 &&
+          decoded.halfmove == 0 && decoded.fullmove == 1);
+    const Board legacy = Board::decodeBoardFromTensor(expected.data(), board.whiteToMove);
+    expect("legacy decoder", legacy.toFEN(), decoded.toFEN());
+    actual.fill(-1.0f);
+    Board::encodeBoardToTensor(legacy, actual.data());
+    check("legacy round trip", std::memcmp(actual.data(), expected.data(), 6144 * sizeof(float)) == 0);
+}
+
+void tensorValidation() {
+    Tokens a{}, b{};
+    Board position = Board::fromFEN("r3k2r/8/8/3pP3/8/8/8/R3K2R w KQkq d6 0 22");
+    const string original = position.toFEN();
+    Board::encodeTokens(position, a.data());
+    Board::encodeTokens(Board::fromFEN("r3k2r/8/8/3pP3/8/8/8/R3K2R w - - 17 44"), b.data());
+    check("different metadata, identical tensors", a == b);
+    check("missing tensor", !Board::decodeTokens(nullptr, true, position));
+    a.back() = 1.0f;
+    check("last replica corrupt", !Board::decodeTokens(a.data(), true, position));
+    for (const float value : {1.0f, 0.5f, -0.0f, std::numeric_limits<float>::quiet_NaN()}) {
+        a = b;
+        // Add a second channel to a1, identically in all eight copies.
+        for (size_t i = 0; i < 96; i += 12) a[i] = value;
+        check("invalid piece encoding", !Board::decodeTokens(a.data(), false, position));
+    }
+    expect("rejection preserves output", position.toFEN(), original);
+}
+
+void vocabulary(bool white) {
+    // Independent enumeration in host string order, including unreachable
+    // from/to pairs. A decoder and encoder with the same bug cannot pass.
+    const string_view ranks = white ? "12345678" : "87654321";
+    constexpr string_view files = "abcdefgh";
+    int index = 0;
+    auto verify = [&](const string& uci) {
+        const auto m = Board::indexToMove(index, white);
+        check(white ? "white UCI" : "black UCI", m.uci == uci, index);
+        check("explicit mover", Board::moveToIndex(m, white) == index, index);
+        check("stored mover", Board::moveToIndex(m) == index, index);
+        ++index;
+    };
+    for (char r : ranks) for (char f : files)
+        for (char destRank : ranks) for (char destFile : files)
+            verify(string{f, r, destFile, destRank});
+    for (char f : files) for (char destFile : files) for (char suffix : string_view("qrbn"))
+        verify(string{f, ranks[6], destFile, ranks[7], suffix});
+    check("complete vocabulary", index == 4352);
+    for (int invalid : {-1, 4352, INT_MAX}) {
+        const auto m = Board::indexToMove(invalid, white);
+        check("invalid move index", m.uci[0] == 0 && Board::moveToIndex(m) == -1);
+    }
+}
+
+void generatedIndex(const char* fen, string_view uci, int expected) {
+    const Board board = Board::fromFEN(fen);
+    int actual = -1;
+    for (const auto& move : board.generateLegalMoves())
+        if (uci == move.uci) actual = Board::moveToIndex(move);
+    expect(uci, std::to_string(actual), std::to_string(expected));
+}
+
+void attacks() {
+    // Two pawns, a knight, two bishops, rook, queen and adjacent king.
+    const Board w = Board::fromFEN("3Q3k/8/1B3B2/8/2K5/2P1PN2/8/3R4 w - - 0 1");
+    const Board b = Board::fromFEN("3r4/8/2p1pn2/2k5/8/1b3b2/8/3q3K b - - 0 1");
+    check("eight white attackers on d4", w.attackCount(27, true) == 8);
+    check("eight black attackers on d5", b.attackCount(35, false) == 8);
+    check("legacy count", w.countAttacksOn(27, true) == 8);
+    check("opposite color", !w.isAttacked(27, false) && b.attackCount(35, true) == 0);
+    const Board blocked = Board::fromFEN("3q3k/3r4/8/8/8/8/3P4/3R3K w - - 0 1");
+    check("nearest slider only", blocked.attackCount(27, false) == 1);
+    check("pawn blocking rook", blocked.attackCount(27, true) == 0);
+    check("no file wrap", Board::fromFEN("8/8/8/8/8/8/7N/7P w - - 0 1").attackCount(8, true) == 0);
+    check("invalid squares", !w.isAttacked(-1, false) && !b.isAttacked(64, true));
+    forbidden("4k3/8/8/8/8/8/8/4K3 w KQ - 0 1", "e1g1");
+    forbidden("4k3/8/8/4P3/8/8/8/4K3 w - d6 0 1", "e5d6");
 }
 
 // Count all legal move sequences, without evaluating or selecting moves.
@@ -95,6 +209,39 @@ int main() {
         std::cout << "Initial position depth " << depth << " = " << nodes << '\n';
         expect("perft", std::to_string(nodes), std::to_string(counts[depth]));
     }
+    std::cout << "Original rules and Perft: " << checks << " checks\n";
+    int start = checks;
+    golden("initial", initial,
+           "RNBQKBNR" "PPPPPPPP" "........" "........"
+           "........" "........" "pppppppp" "rnbqkbnr");
+    golden("white middlegame",
+           "r1bq1rk1/pp2bppp/2n1pn2/2pp4/3P4/2PBPN2/PP1N1PPP/R1BQ1RK1 w - - 2 9",
+           "R.BQ.RK." "PP.N.PPP" "..PBPN.." "...P...."
+           "..pp...." "..n.pn.." "pp..bppp" "r.bq.rk.");
+    golden("black middlegame",
+           "r3k2r/pp1n1ppp/2p1bn2/3pP3/3P4/2N2Q2/PP3PPP/R1B1KB1R b KQkq - 3 12",
+           "R...K..R" "PP.N.PPP" "..P.BN.." "...Pp..."
+           "...p...." "..n..q.." "pp...ppp" "r.b.kb.r");
+    tensorValidation();
+    std::cout << "Tensor parity and validation: " << checks - start << " checks\n";
+
+    start = checks;
+    vocabulary(true);
+    vocabulary(false);
+    generatedIndex(initial, "e2e4", 796);
+    generatedIndex(e4, "e7e5", 796);
+    int slot = 0;
+    for (char suffix : string_view("qrbn")) {
+        generatedIndex("1r2k3/P7/8/8/8/8/8/4K3 w - - 0 1", string("a7b8") + suffix, 4100 + slot);
+        generatedIndex("4k3/8/8/8/8/8/p7/1R2K3 b - - 0 1", string("a2b1") + suffix, 4100 + slot);
+        ++slot;
+    }
+    check("invalid promotion piece", Board::moveToIndex(cap::Move{48,56,6}, true) == -1);
+    check("invalid promotion ranks", Board::moveToIndex(cap::Move{48,56,5}, false) == -1);
+    std::cout << "Move vocabulary and generated moves: " << checks - start << " checks\n";
+    start = checks;
+    attacks();
+    std::cout << "Attack counts and rule guards: " << checks - start << " checks\n";
     std::cout << checks << " checks, " << failures << " failures\n";
     return failures != 0;
 }

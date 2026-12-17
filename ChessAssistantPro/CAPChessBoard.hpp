@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <climits>
+#include <limits>
 #include <cstring>
 #include <cmath>
 #include <string>
@@ -23,9 +24,15 @@ static inline bool isColor(Piece p, bool white) { return white ? isWhite(p) : is
 struct Move {
     uint8_t from, to;
     uint8_t promo; // 0=none, 2=N, 3=B, 4=R, 5=Q
-    char uci[6];
+    char uci[6]{};
+    // Preserve the mover for existing one-argument moveToIndex callers.
+    bool whiteToMove = true;
 
     void toUCI() {
+        if (from >= 64 || to >= 64 || (promo && (promo < 2 || promo > 5))) {
+            uci[0] = 0;
+            return;
+        }
         uci[0] = 'a' + (from & 7);
         uci[1] = '1' + (from >> 3);
         uci[2] = 'a' + (to & 7);
@@ -80,86 +87,52 @@ struct Board {
         return -1;
     }
 
+    // Geometric attacks include pinned pieces. Only the first occupied
+    // square on each ray can attack the target along that ray.
+    int attackCount(int square, bool byWhite) const {
+        if (square < 0 || square >= 64) return 0;
+        const int file = square & 7, rank = square >> 3;
+        int count = 0;
+        const auto onBoard = [](int f, int r) {
+            return f >= 0 && f < 8 && r >= 0 && r < 8;
+        };
+        const int pawnRank = rank + (byWhite ? -1 : 1);
+        for (int f : {file - 1, file + 1})
+            if (onBoard(f, pawnRank) && sq[pawnRank * 8 + f] == (byWhite ? W_PAWN : B_PAWN))
+                ++count;
+
+        static constexpr int knights[][2] = {
+            {1,2}, {1,-2}, {-1,2}, {-1,-2}, {2,1}, {2,-1}, {-2,1}, {-2,-1}
+        };
+        for (const auto& delta : knights) {
+            const int f = file + delta[0], r = rank + delta[1];
+            if (onBoard(f, r) && sq[r * 8 + f] == (byWhite ? W_KNIGHT : B_KNIGHT))
+                ++count;
+        }
+
+        for (int df = -1; df <= 1; ++df) for (int dr = -1; dr <= 1; ++dr) {
+            if (!df && !dr) continue;
+            for (int f = file + df, r = rank + dr; onBoard(f, r); f += df, r += dr) {
+                const Piece pc = sq[r * 8 + f];
+                if (pc == EMPTY) continue;
+                const bool adjacent = f == file + df && r == rank + dr;
+                const int type = pieceType(pc);
+                if (isColor(pc, byWhite) &&
+                    (type == W_QUEEN || (adjacent && type == W_KING) ||
+                     type == (df && dr ? W_BISHOP : W_ROOK)))
+                    ++count;
+                break;
+            }
+        }
+        return count;
+    }
+
     bool isAttacked(int square, bool byWhite) const {
-        int f = square & 7, r = square >> 3;
-        // Pawn attacks
-        if (byWhite) {
-            if (r > 0) {
-                if (f > 0 && sq[square - 9] == W_PAWN) return true;
-                if (f < 7 && sq[square - 7] == W_PAWN) return true;
-            }
-        } else {
-            if (r < 7) {
-                if (f > 0 && sq[square + 7] == B_PAWN) return true;
-                if (f < 7 && sq[square + 9] == B_PAWN) return true;
-            }
-        }
-        // Knight
-        static const int knightD[] = {-17,-15,-10,-6,6,10,15,17};
-        Piece kn = byWhite ? W_KNIGHT : B_KNIGHT;
-        for (int d : knightD) {
-            int t = square + d;
-            if (t < 0 || t > 63) continue;
-            int tf = t & 7, tr = t >> 3;
-            if (abs(tf - f) + abs(tr - r) != 3) continue;
-            if (sq[t] == kn) return true;
-        }
-        // King
-        Piece ki = byWhite ? W_KING : B_KING;
-        for (int dr = -1; dr <= 1; dr++) for (int df = -1; df <= 1; df++) {
-            if (!dr && !df) continue;
-            int tr = r + dr, tf = f + df;
-            if (tr < 0 || tr > 7 || tf < 0 || tf > 7) continue;
-            if (sq[tr * 8 + tf] == ki) return true;
-        }
-        // Sliding: bishop/queen diagonals
-        static const int diagD[] = {-9,-7,7,9};
-        static const int diagDF[] = {-1,1,-1,1};
-        Piece bi = byWhite ? W_BISHOP : B_BISHOP;
-        Piece qu = byWhite ? W_QUEEN : B_QUEEN;
-        for (int d = 0; d < 4; d++) {
-            int cf = f, cr = r;
-            while (true) {
-                cf += diagDF[d]; cr += (diagD[d] > 0 ? 1 : -1) * (abs(diagD[d]) > 1 ? 1 : 1);
-                // simpler: use direction vectors
-                break; // placeholder
-            }
-        }
-        // Let me redo sliding attacks properly
-        // Diagonal directions: NE(+9), NW(+7), SE(-7), SW(-9)
-        {
-            static const int drs[] = {1,1,-1,-1};
-            static const int dfs[] = {1,-1,1,-1};
-            for (int d = 0; d < 4; d++) {
-                int cr = r + drs[d], cf = f + dfs[d];
-                while (cr >= 0 && cr <= 7 && cf >= 0 && cf <= 7) {
-                    Piece p = sq[cr * 8 + cf];
-                    if (p != EMPTY) {
-                        if (p == bi || p == qu) return true;
-                        break;
-                    }
-                    cr += drs[d]; cf += dfs[d];
-                }
-            }
-        }
-        // Rook/queen: rank/file
-        {
-            Piece ro = byWhite ? W_ROOK : B_ROOK;
-            static const int drs[] = {1,-1,0,0};
-            static const int dfs[] = {0,0,1,-1};
-            for (int d = 0; d < 4; d++) {
-                int cr = r + drs[d], cf = f + dfs[d];
-                while (cr >= 0 && cr <= 7 && cf >= 0 && cf <= 7) {
-                    Piece p = sq[cr * 8 + cf];
-                    if (p != EMPTY) {
-                        if (p == ro || p == qu) return true;
-                        break;
-                    }
-                    cr += drs[d]; cf += dfs[d];
-                }
-            }
-        }
-        return false;
+        return attackCount(square, byWhite) != 0;
+    }
+
+    int countAttacksOn(int square, bool byWhite) const {
+        return attackCount(square, byWhite);
     }
 
     bool inCheck() const {
@@ -184,7 +157,7 @@ struct Board {
             b.halfmove = 0;
             // Double push
             if (abs((m.to >> 3) - (m.from >> 3)) == 2)
-                b.epSquare = (m.from + m.to) / 2;
+                b.epSquare = static_cast<int8_t>((m.from + m.to) / 2);
             // En passant capture
             if ((m.to & 7) != (m.from & 7) && captured == EMPTY)
                 b.sq[m.to + (whiteToMove ? -8 : 8)] = EMPTY;
@@ -267,11 +240,11 @@ struct Board {
                 for (int df : {-1, 1}) {
                     int tf = ff + df;
                     if (tf < 0 || tf > 7) continue;
-                    int to = fwd - (from - (fr * 8)) + tf; // = (fr+dir)*8 + tf
-                    to = (fr + dir) * 8 + tf;
+                    const int to = (fr + dir) * 8 + tf;
                     if (to < 0 || to >= 64) continue;
-                    bool canCap = (sq[to] != EMPTY && isColor(sq[to], !us)) || (to == epSquare);
-                    if (!canCap) continue;
+                    const bool enPassant = to == epSquare && sq[to] == EMPTY &&
+                        fr == (us ? 4 : 3) && sq[to - dir * 8] == (us ? B_PAWN : W_PAWN);
+                    if (!isColor(sq[to], !us) && !enPassant) continue;
                     if ((to >> 3) == promoR) {
                         for (int pr : {5,4,3,2}) {
                             Move m{(uint8_t)from,(uint8_t)to,(uint8_t)pr}; m.toUCI();
@@ -326,24 +299,24 @@ struct Board {
                 }
                 // Castling
                 if (us && from == 4) {
-                    if ((castling & 1) && sq[5]==EMPTY && sq[6]==EMPTY &&
+                    if ((castling & 1) && sq[7] == W_ROOK && sq[5]==EMPTY && sq[6]==EMPTY &&
                         !isAttacked(4,false) && !isAttacked(5,false) && !isAttacked(6,false)) {
                         Move m{4,6,0}; m.toUCI();
                         moves.push_back(m);
                     }
-                    if ((castling & 2) && sq[3]==EMPTY && sq[2]==EMPTY && sq[1]==EMPTY &&
+                    if ((castling & 2) && sq[0] == W_ROOK && sq[3]==EMPTY && sq[2]==EMPTY && sq[1]==EMPTY &&
                         !isAttacked(4,false) && !isAttacked(3,false) && !isAttacked(2,false)) {
                         Move m{4,2,0}; m.toUCI();
                         moves.push_back(m);
                     }
                 }
                 if (!us && from == 60) {
-                    if ((castling & 4) && sq[61]==EMPTY && sq[62]==EMPTY &&
+                    if ((castling & 4) && sq[63] == B_ROOK && sq[61]==EMPTY && sq[62]==EMPTY &&
                         !isAttacked(60,true) && !isAttacked(61,true) && !isAttacked(62,true)) {
                         Move m{60,62,0}; m.toUCI();
                         moves.push_back(m);
                     }
-                    if ((castling & 8) && sq[59]==EMPTY && sq[58]==EMPTY && sq[57]==EMPTY &&
+                    if ((castling & 8) && sq[56] == B_ROOK && sq[59]==EMPTY && sq[58]==EMPTY && sq[57]==EMPTY &&
                         !isAttacked(60,true) && !isAttacked(59,true) && !isAttacked(58,true)) {
                         Move m{60,58,0}; m.toUCI();
                         moves.push_back(m);
@@ -351,6 +324,7 @@ struct Board {
                 }
             }
         }
+        for (auto& move : moves) move.whiteToMove = us;
         return moves;
     }
 
@@ -435,54 +409,106 @@ struct Board {
         fen += c.empty() ? "-" : c;
         fen += ' ';
         if (epSquare >= 0) {
-            fen += ('a' + (epSquare & 7));
-            fen += ('1' + (epSquare >> 3));
+            fen += static_cast<char>('a' + (epSquare & 7));
+            fen += static_cast<char>('1' + (epSquare >> 3));
         } else fen += '-';
         fen += " " + std::to_string(halfmove) + " " + std::to_string(fullmove);
         return fen;
     }
 
-    // Move index encoding: from*64 + to for normal, 4096 + from_file*32 + to_file*4 + promo_idx for underpromotions
-    // Total: 4096 + 8*8*4 = 4096 + 256 = 4352
-    static int moveToIndex(Move m) {
-        if (m.promo && m.promo != 5) { // underpromotion (not queen)
-            int fromFile = m.from & 7;
-            int toFile = m.to & 7;
-            int promoIdx = m.promo - 2; // N=0, B=1, R=2
-            return 4096 + fromFile * 32 + toFile * 4 + promoIdx;
-        }
-        return (int)m.from * 64 + (int)m.to;
+    static constexpr int moveCount = 4352;
+    static constexpr int tokenCount = 64 * 96;
+    static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559);
+
+    // The rank reflection is its own inverse. Files never change.
+    static constexpr int relativeSquare(int square, bool white) {
+        return white ? square : (square ^ 56);
     }
 
-    static Move indexToMove(int idx, bool whiteToMove) {
+    // This vocabulary includes non-legal moves. Legality is checked separately.
+    static int moveToIndex(const Move& m, bool white) {
+        if (m.from >= 64 || m.to >= 64) return -1;
+        const int from = relativeSquare(m.from, white);
+        const int to = relativeSquare(m.to, white);
+        if (!m.promo) return 64 * from + to;
+        if (from / 8 != 6 || to / 8 != 7 || m.promo < 2 || m.promo > 5) return -1;
+        // Chess.dylib 0x63B0C reads "qrbn" at 0x6DB08.
+        return 4096 + 32 * (from & 7) + 4 * (to & 7) + (5 - m.promo);
+    }
+
+    static int moveToIndex(const Move& m) {
+        return moveToIndex(m, m.whiteToMove);
+    }
+
+    static Move indexToMove(int idx, bool white) {
+        if (idx < 0 || idx >= moveCount) return Move{64, 64, 0};
+        const bool promotion = idx >= 4096;
+        const int slot = idx - 4096;
+        const int from = promotion ? 48 + slot / 32 : idx / 64;
+        const int to = promotion ? 56 + (slot / 4) % 8 : idx % 64;
         Move m{};
-        if (idx >= 4096) {
-            int rest = idx - 4096;
-            int fromFile = rest / 32;
-            int toFile = (rest % 32) / 4;
-            int promoIdx = rest % 4;
-            int fromRank = whiteToMove ? 6 : 1;
-            int toRank = whiteToMove ? 7 : 0;
-            m.from = fromRank * 8 + fromFile;
-            m.to = toRank * 8 + toFile;
-            m.promo = promoIdx + 2; // N=2, B=3, R=4
-        } else {
-            m.from = idx / 64;
-            m.to = idx % 64;
-            m.promo = 0;
-            // Auto-detect queen promotion
-            // (pawn reaching last rank without explicit promo = queen)
-        }
+        m.from = static_cast<uint8_t>(relativeSquare(from, white));
+        m.to = static_cast<uint8_t>(relativeSquare(to, white));
+        m.promo = static_cast<uint8_t>(promotion ? 5 - slot % 4 : 0);
+        m.whiteToMove = white;
         m.toUCI();
         return m;
     }
 
-    // Geometry features for the 16 layers
-    int countAttacksOn(int square, bool byWhite) const {
-        int count = 0;
-        // Simplified: just check if attacked (for now)
-        if (isAttacked(square, byWhite)) count = 1;
-        return count;
+    // Contiguous Float32 [1,64,96]. Each 12-channel block describes the
+    // SAME position (0x64124..0x6416C), with the moving side first.
+    static void encodeTokens(const Board& b, float* out) {
+        std::fill_n(out, tokenCount, 0.0f);
+        for (int square = 0; square < 64; ++square) {
+            const Piece pc = b.sq[square];
+            if (!isWhite(pc) && !isBlack(pc)) continue;
+            const int row = relativeSquare(square, b.whiteToMove);
+            const int channel = pieceType(pc) - 1 + (isColor(pc, b.whiteToMove) ? 0 : 6);
+            for (int copy = 0; copy < 8; ++copy)
+                out[row * 96 + copy * 12 + channel] = 1.0f;
+        }
+    }
+
+    // Placement only. The caller must supply the actual mover. Castling,
+    // en passant and clocks cannot be recovered from these tokens.
+    // Reject malformed rows without partially updating the destination.
+    static bool decodeTokens(const float* data, bool white, Board& out) {
+        if (!data) return false;
+        Board b{};
+        b.whiteToMove = white;
+        b.epSquare = -1;
+        for (int row = 0; row < 64; ++row) {
+            const float* block = data + row * 96;
+            for (int copy = 1; copy < 8; ++copy)
+                if (std::memcmp(block, block + copy * 12, 12 * sizeof(float)) != 0)
+                    return false;
+            const int square = relativeSquare(row, white);
+            for (int c = 0; c < 12; ++c) {
+                if (block[c] == 0.0f && !std::signbit(block[c])) continue;
+                if (block[c] != 1.0f || b.sq[square] != EMPTY) return false;
+                const bool pieceWhite = (c < 6) == white;
+                b.sq[square] = static_cast<Piece>((pieceWhite ? 1 : 9) + c % 6);
+            }
+        }
+        out = b;
+        return true;
+    }
+
+    static Board decodeTokens(const float* data, bool white) {
+        Board b{};
+        b.whiteToMove = white;
+        b.epSquare = -1;
+        decodeTokens(data, white, b);
+        return b;
+    }
+
+    // Preserve the names used by Tweak.xm.
+    static void encodeBoardToTensor(const Board& b, float* out) {
+        encodeTokens(b, out);
+    }
+
+    static Board decodeBoardFromTensor(const float* data, bool white) {
+        return decodeTokens(data, white);
     }
 
     // King shelter score (0-3): count pawns in front of king
